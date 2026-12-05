@@ -25,6 +25,7 @@ export interface RakitState {
   activeQuoteCode: string | null
   mcpLog: McpToolLogEntry[]
   apiConnected: boolean
+  sessionSellerId: string | null
 }
 
 function makeSeedQuote(): QuoteRecord {
@@ -88,6 +89,7 @@ export function createInitialState(): RakitState {
     activeQuoteCode: seed.code,
     mcpLog: [],
     apiConnected: false,
+    sessionSellerId: null,
   }
   if (typeof window === 'undefined') return base
   try {
@@ -148,15 +150,98 @@ export function buildDemoQrisPayload(billId: string, amountIdr: number): QuotePa
 }
 
 /** Optional live Worker API sync — falls back gracefully to local persistence when running pure Vite dev. */
-export async function fetchBootstrapFromWorker(): Promise<{ sellers: Seller[]; quotes: QuoteRecord[] } | null> {
+export async function fetchBootstrapFromWorker(): Promise<{
+  sellers: Seller[]
+  quotes: QuoteRecord[]
+  sessionSellerId?: string | null
+} | null> {
   try {
-    const res = await fetch('/api/bootstrap', { headers: { Accept: 'application/json' } })
+    const res = await fetch('/api/bootstrap', { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
     if (!res.ok) return null
     const ct = res.headers.get('content-type') || ''
     if (!ct.includes('application/json')) return null
-    return (await res.json()) as { sellers: Seller[]; quotes: QuoteRecord[] }
+    return (await res.json()) as { sellers: Seller[]; quotes: QuoteRecord[]; sessionSellerId?: string | null }
   } catch {
     return null
+  }
+}
+
+export async function fetchQuoteByCodeWorker(code: string): Promise<QuoteRecord | null> {
+  try {
+    const res = await fetch(`/api/quotes/${encodeURIComponent(code)}`, {
+      headers: { Accept: 'application/json' },
+      credentials: 'same-origin',
+    })
+    if (!res.ok) return null
+    const ct = res.headers.get('content-type') || ''
+    if (!ct.includes('application/json')) return null
+    return (await res.json()) as QuoteRecord
+  } catch {
+    return null
+  }
+}
+
+export async function loginSellerWorker(
+  sellerId: string,
+  pin: string,
+): Promise<{ ok: boolean; sellerId?: string; error?: string; offline?: boolean }> {
+  try {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ sellerId, pin }),
+    })
+    const ct = res.headers.get('content-type') || ''
+    if (!ct.includes('application/json')) return { ok: false, offline: true }
+    const data = (await res.json()) as { ok?: boolean; sellerId?: string; error?: string }
+    if (!res.ok) return { ok: false, error: data.error || 'PIN salah.' }
+    return { ok: true, sellerId: data.sellerId ?? sellerId }
+  } catch {
+    return { ok: false, offline: true }
+  }
+}
+
+export async function logoutSellerWorker(): Promise<void> {
+  try {
+    await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' })
+  } catch {
+    // Ignore when offline
+  }
+}
+
+export async function renewPaymentWorker(code: string): Promise<QuoteRecord | null> {
+  try {
+    const res = await fetch(`/api/quotes/${encodeURIComponent(code)}/renew-payment`, {
+      method: 'POST',
+      credentials: 'same-origin',
+    })
+    if (!res.ok) return null
+    return (await res.json()) as QuoteRecord
+  } catch {
+    return null
+  }
+}
+
+export async function uploadQcMediaWorker(
+  code: string,
+  file: File,
+): Promise<{ ok: boolean; url?: string; error?: string; offline?: boolean }> {
+  try {
+    const fd = new FormData()
+    fd.append('file', file)
+    const res = await fetch(`/api/quotes/${encodeURIComponent(code)}/qc-media`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      body: fd,
+    })
+    const ct = res.headers.get('content-type') || ''
+    if (!ct.includes('application/json')) return { ok: false, offline: true }
+    const data = (await res.json()) as { ok?: boolean; url?: string; error?: string }
+    if (!res.ok) return { ok: false, error: data.error || 'Gagal mengunggah bukti QC.' }
+    return { ok: true, url: data.url }
+  } catch {
+    return { ok: false, offline: true }
   }
 }
 
@@ -214,12 +299,13 @@ export async function patchSellerStockWorker(
   }
 }
 
-export async function postRegisterSellerWorker(seller: Seller): Promise<Seller | null> {
+export async function postRegisterSellerWorker(seller: Seller, pin: string): Promise<Seller | null> {
   try {
     const res = await fetch('/api/sellers', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(seller),
+      credentials: 'same-origin',
+      body: JSON.stringify({ ...seller, pin }),
     })
     if (!res.ok) return null
     return (await res.json()) as Seller

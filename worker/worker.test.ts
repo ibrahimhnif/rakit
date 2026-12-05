@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { DEFAULT_SELLERS } from '../src/core/catalog'
+import { createSessionToken, hashPin, readCookie, SESSION_COOKIE, sessionCookieHeader, verifyPin, verifySessionToken } from './auth'
+import { resolvePageMeta } from './meta'
 import { buildBillId, createQrisBill, verifyInternalToken } from './pay'
 
 describe('pay.liostech.id Rakit gateway client', () => {
@@ -37,5 +40,48 @@ describe('pay.liostech.id Rakit gateway client', () => {
       paymentUrl: 'https://pay.liostech.id/q/RKRK4821-1',
       providerRef: 'pay_999',
     })
+  })
+})
+
+describe('seller PIN auth & HMAC session cookies', () => {
+  it('verifies default demo PIN 1234 when pin_hash is null and salted SHA-256 hash when set', async () => {
+    expect(await verifyPin('1234', 'voltcraft-bdg', null)).toBe(true)
+    expect(await verifyPin('9999', 'voltcraft-bdg', null)).toBe(false)
+
+    const h = await hashPin('8821', 'energilab')
+    expect(await verifyPin('8821', 'energilab', h)).toBe(true)
+    expect(await verifyPin('1234', 'energilab', h)).toBe(false)
+  })
+
+  it('signs and verifies HMAC session tokens and rejects tampered tokens', async () => {
+    const token = await createSessionToken('voltcraft-bdg', 'test-secret')
+    const session = await verifySessionToken(token, 'test-secret')
+    expect(session?.sellerId).toBe('voltcraft-bdg')
+    expect(await verifySessionToken(`${token}tampered`, 'test-secret')).toBeNull()
+    expect(await verifySessionToken(token, 'wrong-secret')).toBeNull()
+
+    const hdr = sessionCookieHeader(token, true)
+    expect(hdr).toContain(`${SESSION_COOKIE}=`)
+    expect(hdr).toContain('HttpOnly')
+    expect(hdr).toContain('Secure')
+
+    const req = new Request('https://rakit.liostech.id/', { headers: { Cookie: hdr.split(';')[0] } })
+    expect(readCookie(req, SESSION_COOKIE)).toBe(token)
+  })
+})
+
+describe('dynamic OG meta routing', () => {
+  it('resolves workshop-specific OG meta for /bengkel/:slug', () => {
+    const meta = resolvePageMeta('https://rakit.liostech.id', '/bengkel/voltcraft-bandung', DEFAULT_SELLERS)
+    expect(meta.title).toContain('VoltCraft')
+    expect(meta.title).toContain('Bandung')
+    expect(meta.url).toBe('https://rakit.liostech.id/bengkel/voltcraft-bandung')
+    expect(meta.robots).toBe('index, follow')
+  })
+
+  it('marks /pesanan/:code as noindex, nofollow', () => {
+    const meta = resolvePageMeta('https://rakit.liostech.id', '/pesanan/rk-4821', DEFAULT_SELLERS)
+    expect(meta.title).toContain('#RK-4821')
+    expect(meta.robots).toBe('noindex, nofollow')
   })
 })

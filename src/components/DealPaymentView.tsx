@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { renderSVG } from 'uqr'
 import { buildWhatsappQuoteUrl, formatIdr } from '../core/bom'
 import { evaluatePackElectrical } from '../core/electrical'
@@ -9,10 +10,30 @@ interface Props {
   activeQuote: QuoteRecord | null
   onSelectQuote: (code: string) => void
   onMarkPaid: (code: string) => void
+  onRenewPayment: (code: string) => Promise<void>
   onGoToSeller: () => void
+  onToast: (msg: string) => void
 }
 
-export function DealPaymentView({ quotes, activeQuote, onSelectQuote, onMarkPaid, onGoToSeller }: Props) {
+function isImageUrl(url: string): boolean {
+  return url.startsWith('data:image/') || /\.(png|jpe?g|webp|gif)(\?|$)/i.test(url)
+}
+
+function isVideoUrl(url: string): boolean {
+  return url.startsWith('data:video/') || /\.(mp4|mov|webm)(\?|$)/i.test(url)
+}
+
+export function DealPaymentView({
+  quotes,
+  activeQuote,
+  onSelectQuote,
+  onMarkPaid,
+  onRenewPayment,
+  onGoToSeller,
+  onToast,
+}: Props) {
+  const [renewing, setRenewing] = useState(false)
+
   if (!activeQuote) {
     return (
       <div className="ledger">
@@ -26,6 +47,11 @@ export function DealPaymentView({ quotes, activeQuote, onSelectQuote, onMarkPaid
   const fixReady = activeQuote.fixAmountIdr !== null
   const grandTotal = (activeQuote.fixAmountIdr ?? activeQuote.estimatedTotalIdr) + (activeQuote.shippingIdr ?? 0)
   const isPaid = activeQuote.status === 'paid_building' || activeQuote.status === 'qc_testing' || activeQuote.status === 'shipped'
+  const isExpired =
+    activeQuote.payment?.status === 'expired' ||
+    (!!activeQuote.payment?.expiresAt && !isPaid && Date.parse(activeQuote.payment.expiresAt) < Date.now())
+
+  const permalink = `${window.location.origin}/pesanan/${encodeURIComponent(activeQuote.code)}`
 
   const waUrl = buildWhatsappQuoteUrl({
     sellerWhatsapp: activeQuote.sellerWhatsapp,
@@ -38,12 +64,23 @@ export function DealPaymentView({ quotes, activeQuote, onSelectQuote, onMarkPaid
     estimatedTotalIdr: activeQuote.estimatedTotalIdr,
     customerName: activeQuote.customerName,
     customerNote: activeQuote.customerNote,
-    trackingUrl: `${window.location.origin}/?quote=${activeQuote.code}`,
+    trackingUrl: permalink,
   })
 
   const qrSvg = activeQuote.payment?.qrCode
     ? renderSVG(activeQuote.payment.qrCode, { ecc: 'M', border: 2, pixelSize: 5 })
     : ''
+
+  const copyTrackingLink = () => {
+    void navigator.clipboard?.writeText(permalink)
+    onToast(`Link tracking ${permalink} disalin.`)
+  }
+
+  const handleRenew = async () => {
+    setRenewing(true)
+    await onRenewPayment(activeQuote.code)
+    setRenewing(false)
+  }
 
   return (
     <div>
@@ -84,8 +121,9 @@ export function DealPaymentView({ quotes, activeQuote, onSelectQuote, onMarkPaid
           <div className="kv">
             <span>Konfigurasi 3D</span>
             <strong>
-              {activeQuote.pack.series}S {activeQuote.pack.parallel}P ({electrical.nominalVoltage}V · {electrical.capacityAh}Ah ·{' '}
-              {electrical.energyWh}Wh)
+              {activeQuote.pack.series}S {activeQuote.pack.parallel}P
+              {activeQuote.pack.layers > 1 ? ` × ${activeQuote.pack.layers}L` : ''} ({electrical.nominalVoltage}V ·{' '}
+              {electrical.capacityAh}Ah · {electrical.energyWh}Wh)
             </strong>
           </div>
           <div className="kv">
@@ -120,9 +158,12 @@ export function DealPaymentView({ quotes, activeQuote, onSelectQuote, onMarkPaid
             <a href={waUrl} target="_blank" rel="noreferrer" className="btn ghost">
               Buka Chat WhatsApp Seller →
             </a>
+            <button type="button" className="btn sm ghost" onClick={copyTrackingLink}>
+              Salin Link Tracking
+            </button>
             {!fixReady && (
               <button type="button" className="btn sm ghost" onClick={onGoToSeller}>
-                Simulasi Seller Input Nilai Fix
+                Masuk Seller Input Nilai Fix
               </button>
             )}
           </div>
@@ -134,7 +175,7 @@ export function DealPaymentView({ quotes, activeQuote, onSelectQuote, onMarkPaid
               TAGIHAN NILAI FIX · PERANTARA RAKIT
             </span>
             <span className={`stamp ${isPaid ? 'ok' : ''}`} style={{ fontSize: 12, padding: '2px 7px' }}>
-              {isPaid ? 'LUNAS' : fixReady ? 'NILAI FIX' : 'MENUNGGU FIX'}
+              {isPaid ? 'LUNAS' : isExpired ? 'KEDALUWARSA' : fixReady ? 'NILAI FIX' : 'MENUNGGU FIX'}
             </span>
           </div>
 
@@ -169,14 +210,33 @@ export function DealPaymentView({ quotes, activeQuote, onSelectQuote, onMarkPaid
               <div className="form-f" style={{ fontSize: 13, fontWeight: 800, letterSpacing: '0.06em' }}>
                 QRIS · PAY.LIOSTECH.ID ({activeQuote.payment?.billId})
               </div>
-              <div
-                style={{ width: 170, height: 170 }}
-                // SVG generated deterministically by `uqr` from the QRIS string
-                dangerouslySetInnerHTML={{ __html: qrSvg }}
-              />
-              <button type="button" className="btn full red" onClick={() => onMarkPaid(activeQuote.code)}>
-                Konfirmasi Pembayaran QRIS (Simulasi) →
-              </button>
+              {isExpired ? (
+                <div className="typed" style={{ fontSize: 12, color: 'var(--stamp)' }}>
+                  QRIS tagihan sudah kedaluwarsa. Klik tombol di bawah untuk menerbitkan QRIS baru.
+                </div>
+              ) : (
+                <div
+                  style={{ width: 170, height: 170 }}
+                  // SVG generated deterministically by `uqr` from the QRIS string
+                  dangerouslySetInnerHTML={{ __html: qrSvg }}
+                />
+              )}
+              <div className="btn-row" style={{ width: '100%' }}>
+                {isExpired ? (
+                  <button type="button" className="btn full red" disabled={renewing} onClick={() => void handleRenew()}>
+                    {renewing ? 'Menerbitkan QRIS Baru…' : 'Buat Ulang QRIS Baru →'}
+                  </button>
+                ) : (
+                  <>
+                    <button type="button" className="btn full red" onClick={() => onMarkPaid(activeQuote.code)}>
+                      Konfirmasi Pembayaran QRIS (Simulasi) →
+                    </button>
+                    <button type="button" className="btn sm ghost" disabled={renewing} onClick={() => void handleRenew()}>
+                      {renewing ? 'Memperbarui…' : 'Perbarui QRIS'}
+                    </button>
+                  </>
+                )}
+              </div>
             </div>
           )}
 
@@ -203,9 +263,23 @@ export function DealPaymentView({ quotes, activeQuote, onSelectQuote, onMarkPaid
                   </div>
                 )}
                 {activeQuote.qcProofUrl && (
-                  <div style={{ marginTop: 4 }}>
+                  <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {isImageUrl(activeQuote.qcProofUrl) && (
+                      <img
+                        src={activeQuote.qcProofUrl}
+                        alt={`Bukti QC #${activeQuote.code}`}
+                        style={{ maxHeight: 180, width: '100%', objectFit: 'cover', border: '1.5px solid var(--carbon)', borderRadius: 2 }}
+                      />
+                    )}
+                    {isVideoUrl(activeQuote.qcProofUrl) && (
+                      <video
+                        src={activeQuote.qcProofUrl}
+                        controls
+                        style={{ maxHeight: 200, width: '100%', border: '1.5px solid var(--carbon)', borderRadius: 2 }}
+                      />
+                    )}
                     <a href={activeQuote.qcProofUrl} target="_blank" rel="noreferrer" style={{ color: 'var(--carbon)', fontWeight: 700 }}>
-                      Lihat Bukti Video / Foto QC →
+                      Buka Bukti Video / Foto QC Penuh →
                     </a>
                   </div>
                 )}

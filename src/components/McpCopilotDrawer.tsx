@@ -1,11 +1,15 @@
 import { useState } from 'react'
 import type { McpToolLogEntry } from '../core/types'
 import { runCopilotPrompt, type ByokConfig, type CopilotMessage } from '../mcp/copilot'
-import type { McpToolSpec } from '../mcp/webmcp'
+import type { McpToolSpec, RelayStatus } from '../mcp/webmcp'
 
 interface Props {
   tools: McpToolSpec[]
   log: McpToolLogEntry[]
+  relayEnabled: boolean
+  relayStatus: RelayStatus
+  relayDetail?: string
+  onToggleRelay: () => void
   onClose: () => void
 }
 
@@ -16,10 +20,19 @@ const QUICK_PROMPTS = [
   'Buka mode exploded 3D biar kelihatan susunannya',
 ]
 
-export function McpCopilotDrawer({ tools, log, onClose }: Props) {
+export function McpCopilotDrawer({
+  tools,
+  log,
+  relayEnabled,
+  relayStatus,
+  relayDetail,
+  onToggleRelay,
+  onClose,
+}: Props) {
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
   const [showByok, setShowByok] = useState(false)
+  const [showRelayHelp, setShowRelayHelp] = useState(false)
   const [byok, setByok] = useState<ByokConfig>({
     endpoint: 'https://openrouter.ai/api/v1/chat/completions',
     apiKey: '',
@@ -73,8 +86,49 @@ export function McpCopilotDrawer({ tools, log, onClose }: Props) {
       </div>
 
       <div className="typed" style={{ fontSize: 11, opacity: 0.78, marginBottom: 8 }}>
-        Terpasang di <code>navigator.modelContext</code> (WebMCP), <code>window.__RAKIT_MCP__</code>, &amp;{' '}
-        <code>postMessage</code> JSON-RPC 2.0.
+        Terpasang di <code>navigator.modelContext</code> (WebMCP), <code>window.__RAKIT_MCP__</code>,{' '}
+        <code>postMessage</code> JSON-RPC 2.0, &amp; Local Relay WebSocket.
+      </div>
+
+      <div className="ledger" style={{ marginBottom: 10, display: 'flex', flexDirection: 'column', gap: 6 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div className="typed" style={{ fontSize: 11.5 }}>
+            <strong>Local MCP Relay (Claude / Cursor / Antigravity):</strong>{' '}
+            <span style={{ color: relayStatus === 'connected' ? 'var(--ok)' : 'var(--stamp)' }}>
+              {relayEnabled ? relayStatus.toUpperCase() : 'NONAKTIF'}
+            </span>
+            {relayDetail && relayEnabled ? ` · ${relayDetail}` : ''}
+          </div>
+          <div className="btn-row">
+            <button type="button" className={`btn sm ${relayEnabled ? 'red' : ''}`} onClick={onToggleRelay}>
+              {relayEnabled ? 'Putuskan Relay' : 'Hubungkan ws://127.0.0.1:4789'}
+            </button>
+            <button type="button" className="btn sm ghost" onClick={() => setShowRelayHelp((v) => !v)}>
+              {showRelayHelp ? 'Sembunyikan Config' : 'Cara Pakai'}
+            </button>
+          </div>
+        </div>
+        {showRelayHelp && (
+          <pre
+            className="typed"
+            style={{
+              margin: 0,
+              padding: 8,
+              fontSize: 10.5,
+              background: 'var(--paper-soft)',
+              border: '1px dashed var(--rule)',
+              overflowX: 'auto',
+            }}
+          >{`// Tambahkan di claude_desktop_config.json / .cursor/mcp.json:
+{
+  "mcpServers": {
+    "liosrakit": {
+      "command": "node",
+      "args": ["/path/to/rakit/scripts/mcp-relay.mjs"]
+    }
+  }
+}`}</pre>
+        )}
       </div>
 
       {showByok && (

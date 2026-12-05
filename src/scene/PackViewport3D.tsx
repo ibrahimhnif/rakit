@@ -1,6 +1,7 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, type MutableRefObject } from 'react'
 import * as THREE from 'three'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
+import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js'
 import { BMS_MODELS, NICKEL_SPECS } from '../core/catalog'
 import type { BmsModelId, CellSpec, PackConfig, PackLayoutResult, ViewState } from '../core/types'
 
@@ -9,6 +10,7 @@ interface Props {
   cell: CellSpec
   layout: PackLayoutResult
   view: ViewState
+  exportRef?: MutableRefObject<(() => Promise<Blob>) | null>
 }
 
 const sleeveTexCache = new Map<string, THREE.CanvasTexture>()
@@ -156,8 +158,9 @@ function clearGroup(g: THREE.Group): void {
   }
 }
 
-export function PackViewport3D({ pack, cell, layout, view }: Props) {
+export function PackViewport3D({ pack, cell, layout, view, exportRef }: Props) {
   const mountRef = useRef<HTMLDivElement | null>(null)
+  const rootRef = useRef<THREE.Group | null>(null)
   const explodedRef = useRef({ current: view.exploded, target: view.exploded })
   const ledMatRef = useRef<THREE.MeshStandardMaterial | null>(null)
   const bmsMountRef = useRef(pack.bmsMount ?? 'front')
@@ -256,6 +259,8 @@ export function PackViewport3D({ pack, cell, layout, view }: Props) {
     scene.add(grid)
 
     const root = new THREE.Group()
+    root.name = 'LiosRakitBatteryPack'
+    rootRef.current = root
     scene.add(root)
     const groups = {
       botHold: new THREE.Group(),
@@ -394,6 +399,7 @@ export function PackViewport3D({ pack, cell, layout, view }: Props) {
     return () => {
       cancelAnimationFrame(raf)
       ro.disconnect()
+      rootRef.current = null
       el.removeEventListener('pointerdown', onDown)
       window.removeEventListener('pointerup', onUp)
       window.removeEventListener('pointermove', onMove)
@@ -786,6 +792,34 @@ export function PackViewport3D({ pack, cell, layout, view }: Props) {
     cameraRef.current.targetDist = Math.max(245, rad * 2.58)
     cameraRef.current.lookAt.set(0, layout.heightMm * 0.46, 0)
   }, [pack, cell, layout, view.showHolders, view.showNickel, view.showBms, view.showWrap, view.buildStep])
+
+  useEffect(() => {
+    if (!exportRef) return
+    exportRef.current = () =>
+      new Promise<Blob>((resolve, reject) => {
+        const root = rootRef.current
+        if (!root) {
+          reject(new Error('Scene 3D belum siap.'))
+          return
+        }
+        const exporter = new GLTFExporter()
+        exporter.parse(
+          root,
+          (result) => {
+            if (result instanceof ArrayBuffer) {
+              resolve(new Blob([result], { type: 'model/gltf-binary' }))
+            } else {
+              resolve(new Blob([JSON.stringify(result)], { type: 'model/gltf+json' }))
+            }
+          },
+          (err) => reject(err),
+          { binary: true },
+        )
+      })
+    return () => {
+      exportRef.current = null
+    }
+  }, [exportRef])
 
   return <div ref={mountRef} className="gl-canvas-mount" aria-label="Preview 3D Battery Pack PBR" />
 }

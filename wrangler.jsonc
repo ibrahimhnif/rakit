@@ -9,7 +9,7 @@
     "directory": "./dist",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*"]
+    "run_worker_first": ["/api/*", "/", "/bengkel/*", "/pesanan/*"]
   },
   "d1_databases": [
     {
@@ -19,10 +19,11 @@
       "migrations_dir": "migrations"
     }
   ],
+  "r2_buckets": [{ "binding": "FILES", "bucket_name": "rakit-files" }],
   "vars": {
     "PUBLIC_ORIGIN": "https://rakit.liostech.id",
     "PAY_URL": "https://pay.liostech.id"
   }
-  // Secrets (wrangler secret put ...): PAY_INTERNAL_TOKEN, SELLER_ADMIN_KEY
+  // Secrets (wrangler secret put ...): SESSION_SECRET, PAY_INTERNAL_TOKEN
   // Payment webhooks arrive from pay.liostech.id at https://rakit.liostech.id/api/payments/webhook
 }

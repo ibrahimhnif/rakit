@@ -374,3 +374,110 @@ export function mountClientSideMcp(tools: McpToolSpec[]): () => void {
     }
   }
 }
+
+export type RelayStatus = 'disconnected' | 'connecting' | 'connected' | 'error'
+
+/**
+ * Connects the browser's live client-side WebMCP tools to the local stdio <-> WebSocket relay
+ * (`node scripts/mcp-relay.mjs`) so Claude Desktop, Cursor, or Antigravity can drive the 3D builder live.
+ */
+export function connectLocalMcpRelay(
+  getTools: () => McpToolSpec[],
+  onStatus: (status: RelayStatus, detail?: string) => void,
+  url = 'ws://127.0.0.1:4789',
+): () => void {
+  let closed = false
+  let ws: WebSocket | null = null
+  let retryTimer: number | null = null
+
+  const connect = () => {
+    if (closed) return
+    onStatus('connecting', url)
+    try {
+      ws = new WebSocket(url)
+    } catch (err) {
+      onStatus('error', String(err))
+      return
+    }
+
+    ws.onopen = () => {
+      if (closed) return
+      onStatus('connected', url)
+    }
+
+    ws.onmessage = async (ev) => {
+      let msg: { jsonrpc?: string; id?: unknown; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } }
+      try {
+        msg = JSON.parse(String(ev.data))
+      } catch {
+        return
+      }
+      if (msg.jsonrpc !== '2.0' || !msg.method) return
+      const tools = getTools()
+
+      if (msg.method === 'tools/list') {
+        ws?.send(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              tools: tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+            },
+          }),
+        )
+        return
+      }
+
+      if (msg.method === 'tools/call' && msg.params?.name) {
+        const target = tools.find((t) => t.name === msg.params?.name)
+        if (!target) {
+          ws?.send(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: { code: -32601, message: `Unknown Rakit MCP tool: ${msg.params.name}` },
+            }),
+          )
+          return
+        }
+        try {
+          const out = await target.execute(msg.params.arguments ?? {})
+          ws?.send(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { content: [{ type: 'text', text: JSON.stringify(out) }] },
+            }),
+          )
+        } catch (err) {
+          ws?.send(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: msg.id,
+              error: { code: -32000, message: String(err) },
+            }),
+          )
+        }
+      }
+    }
+
+    ws.onerror = () => {
+      if (!closed) onStatus('error', 'Pastikan `node scripts/mcp-relay.mjs` sedang berjalan.')
+    }
+
+    ws.onclose = () => {
+      if (closed) return
+      onStatus('disconnected', 'Mencoba sambung ulang…')
+      retryTimer = window.setTimeout(connect, 3500)
+    }
+  }
+
+  connect()
+
+  return () => {
+    closed = true
+    if (retryTimer !== null) window.clearTimeout(retryTimer)
+    ws?.close()
+    onStatus('disconnected')
+  }
+}

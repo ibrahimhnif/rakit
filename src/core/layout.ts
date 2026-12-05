@@ -1,6 +1,41 @@
 import { NICKEL_SPECS } from './catalog'
 import type { CellPlacement, CellSpec, NickelSegment, PackConfig, PackLayoutResult } from './types'
 
+export type FootprintPreset = 'rect' | 'triangle' | 'l-shape'
+
+/**
+ * Computes `disabledSlots` for quick 2D pack shapes (applied across all layers).
+ * Guarantees at least 1 active cell remains in every series group so the voltage stays valid.
+ */
+export function computeFootprintPreset(
+  series: number,
+  parallel: number,
+  layers: number,
+  preset: FootprintPreset,
+): number[] {
+  if (preset === 'rect' || parallel <= 1) return []
+  const disabled: number[] = []
+  const perLayer = series * parallel
+
+  for (let li = 0; li < Math.max(1, layers); li++) {
+    for (let si = 0; si < series; si++) {
+      let activeRows = parallel
+      if (preset === 'triangle') {
+        // E-bike frame triangle: tapers linearly from bottom-right toward top-left, min 1 cell per series
+        const frac = series > 1 ? si / (series - 1) : 1
+        activeRows = Math.max(1, Math.round(1 + frac * (parallel - 1)))
+      } else if (preset === 'l-shape') {
+        // L-shape: first half uses full parallel depth, second half trims to ~half depth
+        activeRows = si < Math.ceil(series / 2) ? parallel : Math.max(1, Math.floor(parallel / 2))
+      }
+      for (let pi = 0; pi < parallel - activeRows; pi++) {
+        disabled.push(li * perLayer + si * parallel + pi)
+      }
+    }
+  }
+  return disabled
+}
+
 /**
  * Generates exact 3D coordinates for every cell, top/bottom nickel strip segments,
  * spot-weld count, and overall outer dimensions (mm).

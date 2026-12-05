@@ -10,58 +10,127 @@ import {
   buildDemoQrisPayload,
   createInitialState,
   fetchBootstrapFromWorker,
+  fetchQuoteByCodeWorker,
   generateQuoteCode,
+  loginSellerWorker,
+  logoutSellerWorker,
   patchSellerStockWorker,
   persistState,
   postFixPriceToWorker,
   postQuoteProgressWorker,
   postQuoteToWorker,
   postRegisterSellerWorker,
+  renewPaymentWorker,
+  uploadQcMediaWorker,
   type RakitState,
 } from './core/store'
 import type { CellSpec, PackConfig, QuoteRecord, Seller, ServiceKind, ViewState } from './core/types'
-import { createRakitMcpTools, mountClientSideMcp } from './mcp/webmcp'
+import { connectLocalMcpRelay, createRakitMcpTools, mountClientSideMcp, type RelayStatus } from './mcp/webmcp'
 
 type MainTab = 'customer' | 'deal' | 'seller'
 
+function parseRoute(pathname: string, search: string): {
+  tab: MainTab
+  bengkelSlug?: string
+  quoteCode?: string
+} {
+  const clean = pathname.replace(/\/+$/, '') || '/'
+  const bengkelMatch = clean.match(/^\/bengkel\/([^/]+)$/)
+  if (bengkelMatch) {
+    return { tab: 'customer', bengkelSlug: decodeURIComponent(bengkelMatch[1]) }
+  }
+  const pesananMatch = clean.match(/^\/pesanan\/([^/]+)$/)
+  if (pesananMatch) {
+    return { tab: 'deal', quoteCode: decodeURIComponent(pesananMatch[1]) }
+  }
+  const q = new URLSearchParams(search).get('quote')
+  if (q) return { tab: 'deal', quoteCode: q }
+  return { tab: 'customer' }
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(new Error('Gagal membaca file'))
+    reader.readAsDataURL(file)
+  })
+}
+
 export function App() {
   const [state, setState] = useState<RakitState>(createInitialState)
-  const [tab, setTab] = useState<MainTab>('customer')
+  const [tab, setTab] = useState<MainTab>(() => parseRoute(window.location.pathname, window.location.search).tab)
   const [mcpOpen, setMcpOpen] = useState(false)
+  const [relayEnabled, setRelayEnabled] = useState(false)
+  const [relayStatus, setRelayStatus] = useState<RelayStatus>('disconnected')
+  const [relayDetail, setRelayDetail] = useState<string | undefined>(undefined)
   const [toastMsg, setToastMsg] = useState<string | null>(null)
   const stateRef = useRef(state)
   stateRef.current = state
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg)
-    window.setTimeout(() => setToastMsg((curr) => (curr === msg ? null : curr)), 2800)
+    window.setTimeout(() => setToastMsg((curr) => (curr === msg ? null : curr)), 3200)
   }, [])
 
-  // Persist local state & attempt optional Cloudflare Worker bootstrap
+  const pushPath = useCallback((path: string) => {
+    if (window.location.pathname !== path || window.location.search) {
+      window.history.pushState({}, '', path)
+    }
+  }, [])
+
+  const applyRoute = useCallback((pathname: string, search: string, sellersList?: Seller[]) => {
+    const r = parseRoute(pathname, search)
+    setTab(r.tab)
+    if (r.bengkelSlug) {
+      const list = sellersList ?? stateRef.current.sellers
+      const found = list.find((s) => s.slug === r.bengkelSlug || s.id === r.bengkelSlug)
+      if (found) {
+        setState((prev) => ({ ...prev, selectedSellerId: found.id }))
+      }
+    }
+    if (r.quoteCode) {
+      const code = r.quoteCode
+      setState((prev) => ({ ...prev, activeQuoteCode: code }))
+      void fetchQuoteByCodeWorker(code).then((remoteQuote) => {
+        if (!remoteQuote) return
+        setState((prev) => {
+          const exists = prev.quotes.some((q) => q.code === remoteQuote.code)
+          return {
+            ...prev,
+            quotes: exists
+              ? prev.quotes.map((q) => (q.code === remoteQuote.code ? remoteQuote : q))
+              : [remoteQuote, ...prev.quotes],
+            activeQuoteCode: remoteQuote.code,
+          }
+        })
+      })
+    }
+  }, [])
+
+  // Persist local state
   useEffect(() => {
     persistState(state)
   }, [state])
 
+  // Initial route + Worker bootstrap + popstate navigation
   useEffect(() => {
+    applyRoute(window.location.pathname, window.location.search)
     void fetchBootstrapFromWorker().then((remote) => {
       if (!remote) return
       setState((prev) => ({
         ...prev,
         sellers: remote.sellers.length ? remote.sellers : prev.sellers,
         quotes: remote.quotes.length ? remote.quotes : prev.quotes,
+        sessionSellerId: remote.sessionSellerId ?? prev.sessionSellerId,
         apiConnected: true,
       }))
+      applyRoute(window.location.pathname, window.location.search, remote.sellers)
     })
-  }, [])
-
-  // URL ?quote=RK-XXXX opens Deal & Bayar directly
-  useEffect(() => {
-    const q = new URLSearchParams(window.location.search).get('quote')
-    if (q) {
-      setState((prev) => ({ ...prev, activeQuoteCode: q }))
-      setTab('deal')
-    }
-  }, [])
+    const onPop = () => applyRoute(window.location.pathname, window.location.search)
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [applyRoute])
 
   const selectedSeller = useMemo(
     () => state.sellers.find((s) => s.id === state.selectedSellerId) ?? state.sellers[0],
@@ -77,6 +146,21 @@ export function App() {
     [state.pack, activeCell, layout],
   )
 
+  const navigateTab = useCallback(
+    (next: MainTab) => {
+      setTab(next)
+      if (next === 'customer') {
+        pushPath('/')
+      } else if (next === 'deal') {
+        const code = stateRef.current.activeQuoteCode || stateRef.current.quotes[0]?.code
+        pushPath(code ? `/pesanan/${encodeURIComponent(code)}` : '/')
+      } else {
+        pushPath('/')
+      }
+    },
+    [pushPath],
+  )
+
   const updatePack = useCallback((patch: Partial<PackConfig>) => {
     setState((prev) => ({ ...prev, pack: { ...prev.pack, ...patch } }))
   }, [])
@@ -85,9 +169,41 @@ export function App() {
     setState((prev) => ({ ...prev, view: { ...prev.view, ...patch } }))
   }, [])
 
-  const selectSeller = useCallback((sellerId: string) => {
-    setState((prev) => ({ ...prev, selectedSellerId: sellerId }))
-  }, [])
+  const selectSeller = useCallback(
+    (sellerId: string) => {
+      setState((prev) => ({ ...prev, selectedSellerId: sellerId }))
+      const found = stateRef.current.sellers.find((s) => s.id === sellerId)
+      if (found && window.location.pathname.startsWith('/bengkel/')) {
+        pushPath(`/bengkel/${encodeURIComponent(found.slug)}`)
+      }
+    },
+    [pushPath],
+  )
+
+  const loginSeller = useCallback(
+    async (sellerId: string, pin: string): Promise<{ ok: boolean; error?: string }> => {
+      const res = await loginSellerWorker(sellerId, pin)
+      if (res.offline) {
+        if (pin.trim() !== '1234' && pin.trim().length < 4) {
+          return { ok: false, error: 'PIN salah. (Mode lokal: gunakan 1234)' }
+        }
+        setState((prev) => ({ ...prev, sessionSellerId: sellerId }))
+        showToast('Masuk Dashboard Bengkel (mode lokal).')
+        return { ok: true }
+      }
+      if (!res.ok) return { ok: false, error: res.error || 'PIN bengkel salah.' }
+      setState((prev) => ({ ...prev, sessionSellerId: res.sellerId ?? sellerId }))
+      showToast('Berhasil masuk ke Dashboard Bengkel.')
+      return { ok: true }
+    },
+    [showToast],
+  )
+
+  const logoutSeller = useCallback(async () => {
+    await logoutSellerWorker()
+    setState((prev) => ({ ...prev, sessionSellerId: null }))
+    showToast('Keluar dari sesi bengkel.')
+  }, [showToast])
 
   const updateSellerStock = useCallback((sellerId: string, cellId: string, stockQty: number, priceIdr: number) => {
     setState((prev) => ({
@@ -135,24 +251,28 @@ export function App() {
     [],
   )
 
-  const addCustomCell = useCallback((cell: CellSpec, stockQty: number, sellerId: string) => {
-    setState((prev) => ({
-      ...prev,
-      cells: [...prev.cells, cell],
-      sellers: prev.sellers.map((s) =>
-        s.id !== sellerId
-          ? s
-          : {
-              ...s,
-              stock: {
-                ...s.stock,
-                [cell.id]: { cellId: cell.id, stockQty, priceIdr: cell.defaultPriceIdr, batchNote: 'Sel custom bengkel' },
+  const addCustomCell = useCallback(
+    (cell: CellSpec, stockQty: number, sellerId: string) => {
+      setState((prev) => ({
+        ...prev,
+        cells: [...prev.cells, cell],
+        sellers: prev.sellers.map((s) =>
+          s.id !== sellerId
+            ? s
+            : {
+                ...s,
+                stock: {
+                  ...s.stock,
+                  [cell.id]: { cellId: cell.id, stockQty, priceIdr: cell.defaultPriceIdr, batchNote: 'Sel custom bengkel' },
+                },
               },
-            },
-      ),
-    }))
-    showToast(`Sel ${cell.shortName} ditambahkan ke katalog & stok bengkel.`)
-  }, [showToast])
+        ),
+      }))
+      void patchSellerStockWorker(sellerId, { cellId: cell.id, stockQty, priceIdr: cell.defaultPriceIdr })
+      showToast(`Sel ${cell.shortName} ditambahkan ke katalog & stok bengkel.`)
+    },
+    [showToast],
+  )
 
   const submitQuote = useCallback(
     (customer: { name: string; whatsapp: string; note: string }): string => {
@@ -182,6 +302,8 @@ export function App() {
         shippingIdr: null,
         dealNote: null,
         trackingNumber: null,
+        qcProofUrl: null,
+        qcNote: null,
         payment: null,
       }
       setState((prev) => ({
@@ -190,10 +312,11 @@ export function App() {
         activeQuoteCode: code,
       }))
       setTab('deal')
+      pushPath(`/pesanan/${encodeURIComponent(code)}`)
       void postQuoteToWorker(record)
       return code
     },
-    [],
+    [pushPath],
   )
 
   const sendFixPrice = useCallback(
@@ -219,14 +342,55 @@ export function App() {
         activeQuoteCode: code,
       }))
       setTab('deal')
+      pushPath(`/pesanan/${encodeURIComponent(code)}`)
       showToast(`Nota Nilai Fix #${code} diterbitkan beserta QRIS!`)
-      void postFixPriceToWorker(code, { fixAmountIdr, shippingIdr, dealNote })
+      void postFixPriceToWorker(code, { fixAmountIdr, shippingIdr, dealNote }).then((updated) => {
+        if (!updated) return
+        setState((prev) => ({
+          ...prev,
+          quotes: prev.quotes.map((q) => (q.code === updated.code ? updated : q)),
+        }))
+      })
+    },
+    [pushPath, showToast],
+  )
+
+  const renewPayment = useCallback(
+    async (code: string) => {
+      const updated = await renewPaymentWorker(code)
+      if (updated) {
+        setState((prev) => ({
+          ...prev,
+          quotes: prev.quotes.map((q) => (q.code === updated.code ? updated : q)),
+        }))
+        showToast(`QRIS baru diterbitkan (${updated.payment?.billId}).`)
+        return
+      }
+      // Local fallback
+      const now = new Date().toISOString()
+      setState((prev) => ({
+        ...prev,
+        quotes: prev.quotes.map((q) => {
+          if (q.code !== code) return q
+          const total = (q.fixAmountIdr ?? q.estimatedTotalIdr) + (q.shippingIdr ?? 0)
+          const nextBill = `RK${code.replace(/[^A-Z0-9]/g, '')}-${Math.floor(Date.now() / 1000) % 99}`
+          return { ...q, updatedAt: now, payment: buildDemoQrisPayload(nextBill, total) }
+        }),
+      }))
+      showToast('QRIS baru diterbitkan (mode lokal).')
     },
     [showToast],
   )
 
   const registerSeller = useCallback(
-    (payload: { name: string; city: string; whatsapp: string; leadTime: string; perCellFeeIdr: number }): string => {
+    async (payload: {
+      name: string
+      city: string
+      whatsapp: string
+      leadTime: string
+      perCellFeeIdr: number
+      pin: string
+    }): Promise<string> => {
       const slug = payload.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'bengkel'
       const id = `${slug}-${Date.now().toString(36)}`
       const stock: Seller['stock'] = {}
@@ -256,10 +420,38 @@ export function App() {
         ],
         stock,
       }
-      setState((prev) => ({ ...prev, sellers: [seller, ...prev.sellers], selectedSellerId: id }))
-      showToast(`Bengkel ${seller.name} terdaftar & aktif di LiosRakit!`)
-      void postRegisterSellerWorker(seller)
+      setState((prev) => ({
+        ...prev,
+        sellers: [seller, ...prev.sellers],
+        selectedSellerId: id,
+        sessionSellerId: id,
+      }))
+      showToast(`Bengkel ${seller.name} terdaftar & login aktif!`)
+      await postRegisterSellerWorker(seller, payload.pin)
       return id
+    },
+    [showToast],
+  )
+
+  const uploadQcMedia = useCallback(
+    async (code: string, file: File): Promise<{ ok: boolean; url?: string; error?: string }> => {
+      const res = await uploadQcMediaWorker(code, file)
+      if (res.offline) {
+        const dataUrl = await readFileAsDataUrl(file)
+        setState((prev) => ({
+          ...prev,
+          quotes: prev.quotes.map((q) => (q.code === code ? { ...q, qcProofUrl: dataUrl } : q)),
+        }))
+        showToast('Bukti QC disimpan lokal (mode Vite dev).')
+        return { ok: true, url: dataUrl }
+      }
+      if (!res.ok || !res.url) return { ok: false, error: res.error || 'Gagal mengunggah ke R2.' }
+      setState((prev) => ({
+        ...prev,
+        quotes: prev.quotes.map((q) => (q.code === code ? { ...q, qcProofUrl: res.url } : q)),
+      }))
+      showToast('Bukti QC berhasil diunggah ke Cloudflare R2!')
+      return { ok: true, url: res.url }
     },
     [showToast],
   )
@@ -284,10 +476,11 @@ export function App() {
         activeQuoteCode: code,
       }))
       setTab('deal')
+      pushPath(`/pesanan/${encodeURIComponent(code)}`)
       showToast(`Progres #${code} diperbarui ke ${patch.status === 'shipped' ? 'Dikirim' : 'Lolos Tes QC'}!`)
       void postQuoteProgressWorker(code, patch)
     },
-    [showToast],
+    [pushPath, showToast],
   )
 
   const markQuotePaid = useCallback(
@@ -333,8 +526,26 @@ export function App() {
       }),
     [updatePack, updateView, selectSeller, updateSellerStock, sendFixPrice, logMcpCall],
   )
+  const mcpToolsRef = useRef(mcpTools)
+  mcpToolsRef.current = mcpTools
 
   useEffect(() => mountClientSideMcp(mcpTools), [mcpTools])
+
+  // Optional WebSocket bridge to local stdio MCP relay (`node scripts/mcp-relay.mjs`)
+  useEffect(() => {
+    if (!relayEnabled) {
+      setRelayStatus('disconnected')
+      setRelayDetail(undefined)
+      return
+    }
+    return connectLocalMcpRelay(
+      () => mcpToolsRef.current,
+      (status, detail) => {
+        setRelayStatus(status)
+        setRelayDetail(detail)
+      },
+    )
+  }, [relayEnabled])
 
   const activeQuote =
     state.quotes.find((q) => q.code === state.activeQuoteCode) ?? state.quotes[0] ?? null
@@ -342,7 +553,7 @@ export function App() {
     tab === 'customer'
       ? 'PERANTARA HOBI'
       : tab === 'deal'
-        ? activeQuote?.status === 'paid_building'
+        ? activeQuote?.status === 'paid_building' || activeQuote?.status === 'qc_testing' || activeQuote?.status === 'shipped'
           ? 'LUNAS'
           : 'TAGIHAN FIX'
         : 'DASHBOARD BENGKEL'
@@ -351,7 +562,14 @@ export function App() {
     <div className="desk-shell">
       <header className="desk-top">
         <div className="desk-top-l">
-          <a href="/" className="brand-host" onClick={(e) => { e.preventDefault(); setTab('customer') }}>
+          <a
+            href="/"
+            className="brand-host"
+            onClick={(e) => {
+              e.preventDefault()
+              navigateTab('customer')
+            }}
+          >
             <span className="brand-mark">R</span>
             <span>Rakit</span>
           </a>
@@ -361,14 +579,14 @@ export function App() {
         </div>
 
         <nav className="desk-nav" aria-label="Menu utama">
-          <button type="button" className={`dtab ${tab === 'customer' ? 'active' : ''}`} onClick={() => setTab('customer')}>
+          <button type="button" className={`dtab ${tab === 'customer' ? 'active' : ''}`} onClick={() => navigateTab('customer')}>
             Rakit &amp; Quote
           </button>
-          <button type="button" className={`dtab ${tab === 'deal' ? 'active' : ''}`} onClick={() => setTab('deal')}>
+          <button type="button" className={`dtab ${tab === 'deal' ? 'active' : ''}`} onClick={() => navigateTab('deal')}>
             Deal &amp; Bayar
             {activeQuote?.status === 'fix_price_ready' && <span className="pip" />}
           </button>
-          <button type="button" className={`dtab ${tab === 'seller' ? 'active' : ''}`} onClick={() => setTab('seller')}>
+          <button type="button" className={`dtab ${tab === 'seller' ? 'active' : ''}`} onClick={() => navigateTab('seller')}>
             Dashboard Seller
           </button>
         </nav>
@@ -416,9 +634,14 @@ export function App() {
             <DealPaymentView
               quotes={state.quotes}
               activeQuote={activeQuote}
-              onSelectQuote={(code) => setState((prev) => ({ ...prev, activeQuoteCode: code }))}
+              onSelectQuote={(code) => {
+                setState((prev) => ({ ...prev, activeQuoteCode: code }))
+                pushPath(`/pesanan/${encodeURIComponent(code)}`)
+              }}
               onMarkPaid={markQuotePaid}
-              onGoToSeller={() => setTab('seller')}
+              onRenewPayment={renewPayment}
+              onGoToSeller={() => navigateTab('seller')}
+              onToast={showToast}
             />
           )}
 
@@ -427,16 +650,30 @@ export function App() {
               sellers={state.sellers}
               cells={state.cells}
               quotes={state.quotes}
+              sessionSellerId={state.sessionSellerId}
+              onLoginSeller={loginSeller}
+              onLogoutSeller={logoutSeller}
               onUpdateStock={updateSellerStock}
               onUpdateSellerMeta={updateSellerMeta}
               onAddCustomCell={addCustomCell}
               onRegisterSeller={registerSeller}
               onSendFixPrice={sendFixPrice}
+              onUploadQcMedia={uploadQcMedia}
               onUpdateQuoteProgress={updateQuoteProgress}
             />
           )}
 
-          {mcpOpen && <McpCopilotDrawer tools={mcpTools} log={state.mcpLog} onClose={() => setMcpOpen(false)} />}
+          {mcpOpen && (
+            <McpCopilotDrawer
+              tools={mcpTools}
+              log={state.mcpLog}
+              relayEnabled={relayEnabled}
+              relayStatus={relayStatus}
+              relayDetail={relayDetail}
+              onToggleRelay={() => setRelayEnabled((v) => !v)}
+              onClose={() => setMcpOpen(false)}
+            />
+          )}
         </article>
       </main>
 
@@ -445,7 +682,7 @@ export function App() {
           <strong>LiosRakit</strong> · Bagian dari ekosistem <strong>liostech.id</strong> (bersama LiosPrint)
         </span>
         <span className="typed">
-          {state.apiConnected ? 'Worker D1 Terhubung' : 'Mode Lokal + Siap Deploy Cloudflare D1'}
+          {state.apiConnected ? 'Worker D1 + R2 Terhubung' : 'Mode Lokal + Siap Deploy Cloudflare D1/R2'}
         </span>
       </footer>
 

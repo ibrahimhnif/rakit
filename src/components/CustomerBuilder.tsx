@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { buildWhatsappQuoteUrl, estimateSellerQuote, exportBomCsv, exportWiringSvg, formatIdr } from '../core/bom'
 import { BMS_MODELS, NICKEL_SPECS } from '../core/catalog'
+import { computeFootprintPreset, type FootprintPreset } from '../core/layout'
 import type {
   BmsModelId,
   BmsMount,
@@ -64,6 +65,10 @@ export function CustomerBuilder({
   const [customerNote, setCustomerNote] = useState('')
   const [showOrderFields, setShowOrderFields] = useState(false)
   const [fullscreen3d, setFullscreen3d] = useState(false)
+  const [cityFilter, setCityFilter] = useState<string>('ALL')
+  const [onlyReadyStock, setOnlyReadyStock] = useState(false)
+  const [exportingGlb, setExportingGlb] = useState(false)
+  const exportGlbRef = useRef<(() => Promise<Blob>) | null>(null)
 
   useEffect(() => {
     if (!fullscreen3d) return
@@ -79,12 +84,58 @@ export function CustomerBuilder({
     seller: s,
     est: estimateSellerQuote(s, pack, cell, layout, electrical),
   }))
+  const cities = useMemo(
+    () => Array.from(new Set(sellers.map((s) => s.city).filter(Boolean))).sort(),
+    [sellers],
+  )
+  const filteredEstimates = useMemo(
+    () =>
+      allEstimates.filter(({ seller, est }) => {
+        if (cityFilter !== 'ALL' && seller.city !== cityFilter) return false
+        if (onlyReadyStock && !est.stockEnough) return false
+        return true
+      }),
+    [allEstimates, cityFilter, onlyReadyStock],
+  )
 
-  const toggleSlot = (idx: number) => {
+  const toggleSlot = (slotInLayer: number) => {
     const set = new Set(pack.disabledSlots)
-    if (set.has(idx)) set.delete(idx)
-    else set.add(idx)
+    const perLayer = pack.series * pack.parallel
+    const turningOff = !set.has(slotInLayer)
+    for (let li = 0; li < Math.max(1, pack.layers); li++) {
+      const idx = li * perLayer + slotInLayer
+      if (turningOff) set.add(idx)
+      else set.delete(idx)
+    }
     onUpdatePack({ disabledSlots: [...set] })
+  }
+
+  const applyPreset = (preset: FootprintPreset) => {
+    const disabled = computeFootprintPreset(pack.series, pack.parallel, pack.layers, preset)
+    onUpdatePack({ disabledSlots: disabled })
+  }
+
+  const handleExportGlb = async () => {
+    const fn = exportGlbRef.current
+    if (!fn) {
+      onToast('Scene 3D sedang dimuat, coba sebentar lagi.')
+      return
+    }
+    setExportingGlb(true)
+    try {
+      const blob = await fn()
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `rakit-pack-${pack.series}s${pack.parallel}p-${pack.layers}L.glb`
+      a.click()
+      URL.revokeObjectURL(url)
+      onToast('Model 3D (.GLB) diunduh — siap dibuka di Blender atau print.liostech.id.')
+    } catch (err) {
+      onToast(`Gagal ekspor GLB: ${String(err)}`)
+    } finally {
+      setExportingGlb(false)
+    }
   }
 
   const handleSubmitQuote = () => {
@@ -108,7 +159,7 @@ export function CustomerBuilder({
       estimatedTotalIdr: activeEstimate.totalIdr,
       customerName: customerName.trim() || 'Customer Rakit',
       customerNote: customerNote.trim(),
-      trackingUrl: `${window.location.origin}/?quote=${code}`,
+      trackingUrl: `${window.location.origin}/pesanan/${encodeURIComponent(code)}`,
     })
     onToast(`Quote #${code} dibuat — siap nego di WhatsApp & tunggu nilai fix seller.`)
     if (customerWa.trim()) {
@@ -123,7 +174,7 @@ export function CustomerBuilder({
         <div>
           <figure className="lampiran">
             <div className="stage-box">
-              {!fullscreen3d && <PackViewport3D pack={pack} cell={cell} layout={layout} view={view} />}
+              {!fullscreen3d && <PackViewport3D pack={pack} cell={cell} layout={layout} view={view} exportRef={exportGlbRef} />}
               <div className="stage-ctrl-top">
                 <div className="sgrp">
                   <button
@@ -235,15 +286,19 @@ export function CustomerBuilder({
             {/* 2D Custom Footprint Editor */}
             {view.show2DMap && (
               <div className="map-2d-panel">
-                <div className="sec-h" style={{ marginBottom: 2 }}>
+                <div className="sec-h" style={{ marginBottom: 4 }}>
                   <span>Editor Bentuk 2D (Klik sel untuk aktif/nonaktif)</span>
-                  <button
-                    type="button"
-                    className="btn sm ghost"
-                    onClick={() => onUpdatePack({ disabledSlots: [] })}
-                  >
-                    Reset
-                  </button>
+                  <div className="btn-row">
+                    <button type="button" className="btn sm ghost" onClick={() => applyPreset('rect')}>
+                      Persegi
+                    </button>
+                    <button type="button" className="btn sm ghost" onClick={() => applyPreset('triangle')}>
+                      Segitiga E-Bike
+                    </button>
+                    <button type="button" className="btn sm ghost" onClick={() => applyPreset('l-shape')}>
+                      Bentuk L
+                    </button>
+                  </div>
                 </div>
                 {Array.from({ length: pack.parallel }, (_, pi) => (
                   <div key={pi} className={`hex-row ${pack.layout === 'hex' && pi % 2 === 1 ? 'odd' : ''}`}>
@@ -274,12 +329,20 @@ export function CustomerBuilder({
             <button
               type="button"
               className="btn sm ghost"
+              disabled={exportingGlb}
+              onClick={() => void handleExportGlb()}
+            >
+              {exportingGlb ? 'Menyiapkan GLB…' : 'Unduh Model 3D (.GLB)'}
+            </button>
+            <button
+              type="button"
+              className="btn sm ghost"
               onClick={() => {
                 downloadText(`rakit-wiring-${pack.series}s${pack.parallel}p.svg`, exportWiringSvg(pack, cell, layout), 'image/svg+xml')
                 onToast('Diagram wiring SVG diunduh.')
               }}
             >
-              Unduh Diagram Wiring (SVG)
+              Unduh Wiring (SVG)
             </button>
             <button
               type="button"
@@ -356,6 +419,25 @@ export function CustomerBuilder({
                 value={pack.parallel}
                 onChange={(e) => onUpdatePack({ parallel: Number(e.target.value), disabledSlots: [] })}
               />
+            </div>
+
+            <div className="sl-row" style={{ marginBottom: 8 }}>
+              <div className="sl-top">
+                <span>Susunan Bertingkat (Layers)</span>
+                <strong>{pack.layers} Tingkat · Tinggi {layout.heightMm} mm</strong>
+              </div>
+              <div className="seg cols-3">
+                {([1, 2, 3] as const).map((lv) => (
+                  <button
+                    key={lv}
+                    type="button"
+                    className={pack.layers === lv ? 'active' : ''}
+                    onClick={() => onUpdatePack({ layers: lv, disabledSlots: [] })}
+                  >
+                    {lv} Layer{lv > 1 ? ' (Bertingkat)' : ''}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <select
@@ -565,37 +647,78 @@ export function CustomerBuilder({
 
       {/* Lampiran Bengkel Ready Stock inside same Nota paper */}
       <div className="bengkel-sec">
-        <div className="sec-h" style={{ border: 0, margin: 0, padding: 0 }}>
+        <div className="sec-h" style={{ border: 0, margin: 0, padding: 0, flexWrap: 'wrap', gap: 8 }}>
           <span>Lampiran · Pilih Bengkel / Seller Ready Stock</span>
-          <span className="typed" style={{ fontSize: 12, textTransform: 'none', letterSpacing: 0 }}>
-            {allEstimates.filter((x) => x.est.stockEnough).length} dari {allEstimates.length} bengkel stok cukup
-          </span>
-        </div>
-        <div className="bengkel-grid">
-          {allEstimates.map(({ seller, est }) => (
-            <button
-              key={seller.id}
-              type="button"
-              className={`bcard ${seller.id === selectedSeller.id ? 'active' : ''}`}
-              onClick={() => onSelectSeller(seller.id)}
+          <div className="btn-row" style={{ alignItems: 'center' }}>
+            <select
+              className="nota-select"
+              aria-label="Filter kota bengkel"
+              style={{ width: 'auto', padding: '4px 8px', fontSize: 12 }}
+              value={cityFilter}
+              onChange={(e) => setCityFilter(e.target.value)}
             >
-              <div className="bcard-top">
-                <span className="bcard-name">{seller.name}</span>
-                <span className="bcard-price">{formatIdr(est.totalIdr)}</span>
-              </div>
-              <div className="bcard-sub">
-                {seller.city} · ★ {seller.rating} ({seller.completedPacks} pack)
-              </div>
-              <div className="bcard-sub">{seller.stock[cell.id]?.batchNote || seller.warranty}</div>
-              <div className="bcard-foot">
-                <span>{seller.leadTime}</span>
-                <span className={`mini-stamp ${est.stockEnough ? '' : 'danger'}`}>
-                  {est.stockEnough ? `READY ${est.stockQty}` : `KURANG ${est.stockQty}/${est.neededCells}`}
-                </span>
-              </div>
+              <option value="ALL">Semua Kota ({sellers.length})</option>
+              {cities.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className={`btn sm ${onlyReadyStock ? '' : 'ghost'}`}
+              onClick={() => setOnlyReadyStock((v) => !v)}
+            >
+              {onlyReadyStock ? '✓ Stok Cukup Saja' : 'Hanya Stok Cukup'}
             </button>
-          ))}
+            <button
+              type="button"
+              className="btn sm ghost"
+              onClick={() => {
+                const url = `${window.location.origin}/bengkel/${encodeURIComponent(selectedSeller.slug)}`
+                void navigator.clipboard?.writeText(url)
+                onToast(`Link bengkel ${selectedSeller.name} (${url}) disalin.`)
+              }}
+            >
+              Salin Link Bengkel
+            </button>
+          </div>
         </div>
+        <div className="typed" style={{ fontSize: 11.5, opacity: 0.78 }}>
+          Menampilkan {filteredEstimates.length} bengkel · {allEstimates.filter((x) => x.est.stockEnough).length} dari{' '}
+          {allEstimates.length} bengkel stok cukup untuk {electrical.activeCells} sel {cell.shortName}
+        </div>
+        {filteredEstimates.length === 0 ? (
+          <div className="ledger typed" style={{ fontSize: 12 }}>
+            Tidak ada bengkel yang cocok dengan filter kota / stok saat ini. Coba pilih &ldquo;Semua Kota&rdquo; atau matikan filter stok.
+          </div>
+        ) : (
+          <div className="bengkel-grid">
+            {filteredEstimates.map(({ seller, est }) => (
+              <button
+                key={seller.id}
+                type="button"
+                className={`bcard ${seller.id === selectedSeller.id ? 'active' : ''}`}
+                onClick={() => onSelectSeller(seller.id)}
+              >
+                <div className="bcard-top">
+                  <span className="bcard-name">{seller.name}</span>
+                  <span className="bcard-price">{formatIdr(est.totalIdr)}</span>
+                </div>
+                <div className="bcard-sub">
+                  {seller.city} · ★ {seller.rating} ({seller.completedPacks} pack)
+                </div>
+                <div className="bcard-sub">{seller.stock[cell.id]?.batchNote || seller.warranty}</div>
+                <div className="bcard-foot">
+                  <span>{seller.leadTime}</span>
+                  <span className={`mini-stamp ${est.stockEnough ? '' : 'danger'}`}>
+                    {est.stockEnough ? `READY ${est.stockQty}` : `KURANG ${est.stockQty}/${est.neededCells}`}
+                  </span>
+                </div>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* Fullscreen 3D Modal Dialog */}
@@ -642,7 +765,7 @@ export function CustomerBuilder({
             </div>
 
             <div className="modal-stage">
-              <PackViewport3D pack={pack} cell={cell} layout={layout} view={view} />
+              <PackViewport3D pack={pack} cell={cell} layout={layout} view={view} exportRef={exportGlbRef} />
               <div className="stage-ctrl-top">
                 <div className="sgrp">
                   <button
