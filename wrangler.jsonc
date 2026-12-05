@@ -1,0 +1,28 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "rakit",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-11-01",
+  "routes": [{ "pattern": "rakit.liostech.id", "custom_domain": true }],
+  "workers_dev": true,
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "rakit",
+      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "PUBLIC_ORIGIN": "https://rakit.liostech.id",
+    "PAY_URL": "https://pay.liostech.id"
+  }
+  // Secrets (wrangler secret put ...): PAY_INTERNAL_TOKEN, SELLER_ADMIN_KEY
+  // Payment webhooks arrive from pay.liostech.id at https://rakit.liostech.id/api/payments/webhook
+}

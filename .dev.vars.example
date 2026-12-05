@@ -1,0 +1,3 @@
+# Copy to .dev.vars for local Cloudflare Worker testing (`npm run cf:dev`)
+PAY_INTERNAL_TOKEN=dev-pay-token
+SELLER_ADMIN_KEY=dev-seller-key
