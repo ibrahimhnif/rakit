@@ -15,7 +15,7 @@
     {
       "binding": "DB",
       "database_name": "rakit",
-      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "database_id": "da7949b6-ac23-4118-8b47-f20fb76c1a8a",
       "migrations_dir": "migrations"
     }
   ],
