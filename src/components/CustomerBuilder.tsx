@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { buildWhatsappQuoteUrl, estimateSellerQuote, exportBomCsv, exportWiringSvg, formatIdr } from '../core/bom'
 import { BMS_MODELS, NICKEL_SPECS } from '../core/catalog'
+import { estimateEnclosureSpec, generateEnclosureStl } from '../core/enclosure'
 import { computeFootprintPreset, type FootprintPreset } from '../core/layout'
 import type {
   BmsModelId,
@@ -15,7 +16,10 @@ import type {
   ServiceKind,
   ViewState,
 } from '../core/types'
-import { PackViewport3D } from '../scene/PackViewport3D'
+
+const PackViewport3D = lazy(() =>
+  import('../scene/PackViewport3D').then((m) => ({ default: m.PackViewport3D })),
+)
 
 interface Props {
   cells: CellSpec[]
@@ -80,6 +84,7 @@ export function CustomerBuilder({
   }, [fullscreen3d])
 
   const activeEstimate = estimateSellerQuote(selectedSeller, pack, cell, layout, electrical)
+  const enclosureSpec = useMemo(() => estimateEnclosureSpec(layout), [layout])
   const allEstimates = sellers.map((s) => ({
     seller: s,
     est: estimateSellerQuote(s, pack, cell, layout, electrical),
@@ -113,6 +118,31 @@ export function CustomerBuilder({
   const applyPreset = (preset: FootprintPreset) => {
     const disabled = computeFootprintPreset(pack.series, pack.parallel, pack.layers, preset)
     onUpdatePack({ disabledSlots: disabled })
+  }
+
+  const handleExportStl = () => {
+    const { stlBytes, spec } = generateEnclosureStl(layout)
+    const blob = new Blob([stlBytes as BlobPart], { type: 'model/stl' })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = `casing-rakit-${pack.series}s${pack.parallel}p-${Math.round(spec.outerWidthMm)}x${Math.round(spec.outerDepthMm)}x${Math.round(spec.outerHeightMm)}mm.stl`
+    a.click()
+    URL.revokeObjectURL(url)
+    onToast(
+      `Casing 3D (.STL) ${spec.outerWidthMm}×${spec.outerDepthMm}×${spec.outerHeightMm} mm (~${spec.estimatedWeightGramsPetg}g ${spec.recommendedFilament}) diunduh — siap unggah ke print.liostech.id!`,
+    )
+  }
+
+  const handleOpenLiosPrint = () => {
+    const summary = `Casing baterai ${pack.series}S${pack.parallel}P (${cell.shortName}): luar ${enclosureSpec.outerWidthMm}×${enclosureSpec.outerDepthMm}×${enclosureSpec.outerHeightMm} mm, dinding ${enclosureSpec.wallMm} mm, estimasi ~${enclosureSpec.estimatedWeightGramsPetg}g ${enclosureSpec.recommendedFilament}`
+    void navigator.clipboard?.writeText(summary)
+    onToast('Spek casing disalin — unduh file .STL lalu unggah di LiosPrint!')
+    window.open(
+      `https://print.liostech.id/?from=rakit&material=${enclosureSpec.recommendedFilament}&grams=${enclosureSpec.estimatedWeightGramsPetg}`,
+      '_blank',
+      'noopener,noreferrer',
+    )
   }
 
   const handleExportGlb = async () => {
@@ -174,7 +204,17 @@ export function CustomerBuilder({
         <div>
           <figure className="lampiran">
             <div className="stage-box">
-              {!fullscreen3d && <PackViewport3D pack={pack} cell={cell} layout={layout} view={view} exportRef={exportGlbRef} />}
+              {!fullscreen3d && (
+                <Suspense
+                  fallback={
+                    <div className="gl-canvas-mount" style={{ display: 'grid', placeItems: 'center', color: '#E8E3D2', fontSize: 12 }}>
+                      Memuat Studio 3D PBR…
+                    </div>
+                  }
+                >
+                  <PackViewport3D pack={pack} cell={cell} layout={layout} view={view} exportRef={exportGlbRef} />
+                </Suspense>
+              )}
               <div className="stage-ctrl-top">
                 <div className="sgrp">
                   <button
@@ -324,7 +364,7 @@ export function CustomerBuilder({
             )}
           </figure>
 
-          {/* Export shortcuts */}
+          {/* Export shortcuts & LiosPrint 3D Casing Bridge */}
           <div className="btn-row" style={{ marginTop: 10 }}>
             <button
               type="button"
@@ -332,7 +372,10 @@ export function CustomerBuilder({
               disabled={exportingGlb}
               onClick={() => void handleExportGlb()}
             >
-              {exportingGlb ? 'Menyiapkan GLB…' : 'Unduh Model 3D (.GLB)'}
+              {exportingGlb ? 'Menyiapkan GLB…' : 'Unduh Pack 3D (.GLB)'}
+            </button>
+            <button type="button" className="btn sm ghost" onClick={handleExportStl}>
+              Unduh Casing (.STL)
             </button>
             <button
               type="button"
@@ -342,7 +385,7 @@ export function CustomerBuilder({
                 onToast('Diagram wiring SVG diunduh.')
               }}
             >
-              Unduh Wiring (SVG)
+              Wiring (SVG)
             </button>
             <button
               type="button"
@@ -352,7 +395,28 @@ export function CustomerBuilder({
                 onToast('Rincian BOM CSV diunduh.')
               }}
             >
-              Unduh BOM (CSV)
+              BOM (CSV)
+            </button>
+          </div>
+
+          <div
+            className="ledger"
+            style={{
+              marginTop: 8,
+              padding: '8px 10px',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: 8,
+              flexWrap: 'wrap',
+            }}
+          >
+            <div className="typed" style={{ fontSize: 11.5 }}>
+              <strong>Butuh Casing 3D Print?</strong> Box luar {enclosureSpec.outerWidthMm}×{enclosureSpec.outerDepthMm}×
+              {enclosureSpec.outerHeightMm} mm (~{enclosureSpec.estimatedWeightGramsPetg}g {enclosureSpec.recommendedFilament})
+            </div>
+            <button type="button" className="btn sm" onClick={handleOpenLiosPrint}>
+              Cetak di LiosPrint ↗
             </button>
           </div>
         </div>
@@ -765,7 +829,15 @@ export function CustomerBuilder({
             </div>
 
             <div className="modal-stage">
-              <PackViewport3D pack={pack} cell={cell} layout={layout} view={view} exportRef={exportGlbRef} />
+              <Suspense
+                fallback={
+                  <div className="gl-canvas-mount" style={{ display: 'grid', placeItems: 'center', color: '#E8E3D2', fontSize: 12 }}>
+                    Memuat Studio 3D PBR…
+                  </div>
+                }
+              >
+                <PackViewport3D pack={pack} cell={cell} layout={layout} view={view} exportRef={exportGlbRef} />
+              </Suspense>
               <div className="stage-ctrl-top">
                 <div className="sgrp">
                   <button

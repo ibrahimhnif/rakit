@@ -9,6 +9,7 @@ import type {
   QuotePayment,
   QuoteRecord,
   Seller,
+  SellerPayoutAccount,
   ServiceKind,
   ViewState,
 } from './types'
@@ -26,6 +27,7 @@ export interface RakitState {
   mcpLog: McpToolLogEntry[]
   apiConnected: boolean
   sessionSellerId: string | null
+  paymentMode: 'live' | 'demo'
 }
 
 function makeSeedQuote(): QuoteRecord {
@@ -90,6 +92,7 @@ export function createInitialState(): RakitState {
     mcpLog: [],
     apiConnected: false,
     sessionSellerId: null,
+    paymentMode: 'demo',
   }
   if (typeof window === 'undefined') return base
   try {
@@ -152,21 +155,31 @@ export function buildDemoQrisPayload(billId: string, amountIdr: number): QuotePa
 /** Optional live Worker API sync — falls back gracefully to local persistence when running pure Vite dev. */
 export async function fetchBootstrapFromWorker(): Promise<{
   sellers: Seller[]
+  customCells?: CellSpec[]
   quotes: QuoteRecord[]
   sessionSellerId?: string | null
+  paymentMode?: 'live' | 'demo'
 } | null> {
   try {
     const res = await fetch('/api/bootstrap', { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
     if (!res.ok) return null
     const ct = res.headers.get('content-type') || ''
     if (!ct.includes('application/json')) return null
-    return (await res.json()) as { sellers: Seller[]; quotes: QuoteRecord[]; sessionSellerId?: string | null }
+    return (await res.json()) as {
+      sellers: Seller[]
+      customCells?: CellSpec[]
+      quotes: QuoteRecord[]
+      sessionSellerId?: string | null
+      paymentMode?: 'live' | 'demo'
+    }
   } catch {
     return null
   }
 }
 
-export async function fetchQuoteByCodeWorker(code: string): Promise<QuoteRecord | null> {
+export async function fetchQuoteByCodeWorker(
+  code: string,
+): Promise<(QuoteRecord & { paymentMode?: 'live' | 'demo' }) | null> {
   try {
     const res = await fetch(`/api/quotes/${encodeURIComponent(code)}`, {
       headers: { Accept: 'application/json' },
@@ -175,9 +188,79 @@ export async function fetchQuoteByCodeWorker(code: string): Promise<QuoteRecord 
     if (!res.ok) return null
     const ct = res.headers.get('content-type') || ''
     if (!ct.includes('application/json')) return null
+    return (await res.json()) as QuoteRecord & { paymentMode?: 'live' | 'demo' }
+  } catch {
+    return null
+  }
+}
+
+export async function changePinWorker(
+  currentPin: string,
+  newPin: string,
+): Promise<{ ok: boolean; error?: string; offline?: boolean }> {
+  try {
+    const res = await fetch('/api/auth/change-pin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ currentPin, newPin }),
+    })
+    const ct = res.headers.get('content-type') || ''
+    if (!ct.includes('application/json')) return { ok: false, offline: true }
+    const data = (await res.json()) as { ok?: boolean; error?: string }
+    if (!res.ok) return { ok: false, error: data.error || 'Gagal mengganti PIN.' }
+    return { ok: true }
+  } catch {
+    return { ok: false, offline: true }
+  }
+}
+
+export async function postCustomCellWorker(cell: CellSpec, stockQty: number): Promise<boolean> {
+  try {
+    const res = await fetch('/api/cells', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ cell, stockQty }),
+    })
+    return res.ok
+  } catch {
+    return false
+  }
+}
+
+export async function confirmDeliveryWorker(
+  code: string,
+  payload: { rating: number; comment: string },
+): Promise<QuoteRecord | null> {
+  try {
+    const res = await fetch(`/api/quotes/${encodeURIComponent(code)}/confirm-delivery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify(payload),
+    })
+    if (!res.ok) return null
     return (await res.json()) as QuoteRecord
   } catch {
     return null
+  }
+}
+
+export async function testSellerNotifyWorker(
+  sellerId: string,
+): Promise<{ ok: boolean; channels?: string[]; errors?: string[]; error?: string; offline?: boolean }> {
+  try {
+    const res = await fetch(`/api/sellers/${encodeURIComponent(sellerId)}/test-notify`, {
+      method: 'POST',
+      credentials: 'same-origin',
+    })
+    const ct = res.headers.get('content-type') || ''
+    if (!ct.includes('application/json')) return { ok: false, offline: true }
+    const data = (await res.json()) as { ok?: boolean; channels?: string[]; errors?: string[]; error?: string }
+    return { ok: Boolean(data.ok), channels: data.channels, errors: data.errors, error: data.error }
+  } catch {
+    return { ok: false, offline: true }
   }
 }
 
@@ -282,20 +365,33 @@ export async function patchSellerStockWorker(
     cellId?: string
     stockQty?: number
     priceIdr?: number
+    batchNote?: string
     serviceKind?: ServiceKind
+    baseFeeIdr?: number
     perCellFeeIdr?: number
     leadTime?: string
+    warranty?: string
+    bmsBasePriceIdr?: number
+    accessoriesPackIdr?: number
+    payoutAccount?: SellerPayoutAccount | null
+    notifyWebhookUrl?: string | null
+    telegramChatId?: string | null
   },
-): Promise<boolean> {
+): Promise<{ ok: boolean; error?: string }> {
   try {
     const res = await fetch(`/api/sellers/${encodeURIComponent(sellerId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
       body: JSON.stringify(payload),
     })
-    return res.ok
+    if (!res.ok) {
+      const data = (await res.json().catch(() => ({}))) as { error?: string }
+      return { ok: false, error: data.error }
+    }
+    return { ok: true }
   } catch {
-    return false
+    return { ok: false }
   }
 }
 

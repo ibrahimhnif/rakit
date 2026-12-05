@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { DEFAULT_SELLERS } from '../src/core/catalog'
 import { createSessionToken, hashPin, readCookie, SESSION_COOKIE, sessionCookieHeader, verifyPin, verifySessionToken } from './auth'
 import { resolvePageMeta } from './meta'
+import { dispatchSellerNotification, isSafeWebhookUrl } from './notify'
 import { buildBillId, createQrisBill, verifyInternalToken } from './pay'
 
 describe('pay.liostech.id Rakit gateway client', () => {
@@ -83,5 +84,37 @@ describe('dynamic OG meta routing', () => {
     const meta = resolvePageMeta('https://rakit.liostech.id', '/pesanan/rk-4821', DEFAULT_SELLERS)
     expect(meta.title).toContain('#RK-4821')
     expect(meta.robots).toBe('noindex, nofollow')
+  })
+})
+
+describe('seller webhook & Telegram notifications', () => {
+  it('blocks non-HTTPS and private/loopback webhook URLs against SSRF', () => {
+    expect(isSafeWebhookUrl('https://discord.com/api/webhooks/123/abc')).toBe(true)
+    expect(isSafeWebhookUrl('http://discord.com/api/webhooks/123/abc')).toBe(false)
+    expect(isSafeWebhookUrl('https://127.0.0.1/hook')).toBe(false)
+    expect(isSafeWebhookUrl('https://localhost:8080/hook')).toBe(false)
+    expect(isSafeWebhookUrl('https://192.168.1.5/hook')).toBe(false)
+  })
+
+  it('dispatches formatted payload to configured webhook & Telegram channels', async () => {
+    const calls: string[] = []
+    const mockFetch: typeof fetch = async (input) => {
+      calls.push(String(input))
+      return new Response('ok', { status: 200 })
+    }
+    const seller = {
+      ...DEFAULT_SELLERS[0],
+      notifyWebhookUrl: 'https://hooks.example.com/rakit',
+      telegramChatId: '987654321',
+    }
+    const res = await dispatchSellerNotification(
+      seller,
+      { type: 'quote_created', title: 'Quote #RK-99', message: 'Test', quoteCode: 'RK-99' },
+      'bot-token',
+      mockFetch,
+    )
+    expect(res.sent).toBe(true)
+    expect(res.channels).toEqual(['webhook', 'telegram'])
+    expect(calls).toHaveLength(2)
   })
 })

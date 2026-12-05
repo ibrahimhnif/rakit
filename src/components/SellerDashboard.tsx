@@ -1,6 +1,27 @@
 import { useEffect, useState } from 'react'
 import { formatIdr } from '../core/bom'
-import type { CellChemistry, CellFormFactor, CellSpec, QuoteRecord, Seller, ServiceKind } from '../core/types'
+import type {
+  CellChemistry,
+  CellFormFactor,
+  CellSpec,
+  QuoteRecord,
+  Seller,
+  SellerPayoutAccount,
+  ServiceKind,
+} from '../core/types'
+
+export interface SellerMetaPatch {
+  leadTime?: string
+  warranty?: string
+  bmsBasePriceIdr?: number
+  accessoriesPackIdr?: number
+  serviceKind?: ServiceKind
+  baseFeeIdr?: number
+  perCellFeeIdr?: number
+  payoutAccount?: SellerPayoutAccount | null
+  notifyWebhookUrl?: string | null
+  telegramChatId?: string | null
+}
 
 interface Props {
   sellers: Seller[]
@@ -9,9 +30,11 @@ interface Props {
   sessionSellerId: string | null
   onLoginSeller: (sellerId: string, pin: string) => Promise<{ ok: boolean; error?: string }>
   onLogoutSeller: () => Promise<void>
-  onUpdateStock: (sellerId: string, cellId: string, stockQty: number, priceIdr: number) => void
-  onUpdateSellerMeta: (sellerId: string, patch: { leadTime?: string; perCellFeeIdr?: number; serviceKind?: ServiceKind }) => void
-  onAddCustomCell: (cell: CellSpec, stockQty: number, sellerId: string) => void
+  onChangePin: (currentPin: string, newPin: string) => Promise<{ ok: boolean; error?: string }>
+  onUpdateStock: (sellerId: string, cellId: string, stockQty: number, priceIdr: number, batchNote?: string) => void
+  onUpdateSellerMeta: (sellerId: string, patch: SellerMetaPatch) => Promise<{ ok: boolean; error?: string }>
+  onTestNotify: (sellerId: string) => Promise<{ ok: boolean; channels?: string[]; errors?: string[]; error?: string }>
+  onAddCustomCell: (cell: CellSpec, stockQty: number, sellerId: string) => Promise<void>
   onRegisterSeller: (payload: {
     name: string
     city: string
@@ -57,8 +80,10 @@ export function SellerDashboard({
   sessionSellerId,
   onLoginSeller,
   onLogoutSeller,
+  onChangePin,
   onUpdateStock,
   onUpdateSellerMeta,
+  onTestNotify,
   onAddCustomCell,
   onRegisterSeller,
   onSendFixPrice,
@@ -86,7 +111,27 @@ export function SellerDashboard({
   const [uploadingQc, setUploadingQc] = useState(false)
   const [uploadErr, setUploadErr] = useState<string | null>(null)
 
-  // Sync form inputs whenever targetQuote changes
+  // Workshop settings & security panel
+  const [showSettings, setShowSettings] = useState(false)
+  const [oldPin, setOldPin] = useState('')
+  const [newPin, setNewPin] = useState('')
+  const [pinMsg, setPinMsg] = useState<string | null>(null)
+  const [bankName, setBankName] = useState(seller?.payoutAccount?.bankName ?? 'BCA')
+  const [accountNumber, setAccountNumber] = useState(seller?.payoutAccount?.accountNumber ?? '')
+  const [accountHolder, setAccountHolder] = useState(seller?.payoutAccount?.accountHolder ?? '')
+  const [webhookUrl, setWebhookUrl] = useState(seller?.notifyWebhookUrl ?? '')
+  const [tgChatId, setTgChatId] = useState(seller?.telegramChatId ?? '')
+  const [notifyMsg, setNotifyMsg] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!seller) return
+    setBankName(seller.payoutAccount?.bankName ?? 'BCA')
+    setAccountNumber(seller.payoutAccount?.accountNumber ?? '')
+    setAccountHolder(seller.payoutAccount?.accountHolder ?? '')
+    setWebhookUrl(seller.notifyWebhookUrl ?? '')
+    setTgChatId(seller.telegramChatId ?? '')
+  }, [seller?.id]) // eslint-disable-line react-hooks/exhaustive-deps
+
   useEffect(() => {
     if (!targetQuote) return
     setSelectedQuoteCode(targetQuote.code)
@@ -150,11 +195,8 @@ export function SellerDashboard({
     setLoginErr(null)
     const res = await onLoginSeller(sid, pinVal)
     setLoginBusy(false)
-    if (!res.ok) {
-      setLoginErr(res.error || 'PIN bengkel salah.')
-    } else {
-      setLoginPin('')
-    }
+    if (!res.ok) setLoginErr(res.error || 'PIN bengkel salah.')
+    else setLoginPin('')
   }
 
   const handleRegister = async () => {
@@ -181,7 +223,7 @@ export function SellerDashboard({
     setShowRegister(false)
   }
 
-  const handleAddCell = () => {
+  const handleAddCell = async () => {
     if (!seller) return
     const clean = cName.trim()
     if (!clean) return
@@ -190,7 +232,7 @@ export function SellerDashboard({
     const maxV = Math.max(nomV + 0.1, Number(cMaxV) || CHEM_VOLT_DEFAULTS[cChem].max)
     const dia = Math.max(8, Number(cDia) || 21.4)
     const thick = cForm === 'prismatic' || cForm === 'pouch' ? Math.max(4, Number(cThick) || 12) : dia
-    onAddCustomCell(
+    await onAddCustomCell(
       {
         id,
         name: `${clean} · ${cForm.toUpperCase()}`,
@@ -227,11 +269,42 @@ export function SellerDashboard({
     setUploadErr(null)
     const res = await onUploadQcMedia(targetQuote.code, file)
     setUploadingQc(false)
-    if (res.ok && res.url) {
-      setQcProofUrl(res.url)
+    if (res.ok && res.url) setQcProofUrl(res.url)
+    else setUploadErr(res.error || 'Gagal mengunggah bukti QC.')
+  }
+
+  const handleChangePin = async () => {
+    setPinMsg(null)
+    const res = await onChangePin(oldPin, newPin)
+    if (res.ok) {
+      setPinMsg('PIN bengkel berhasil diperbarui!')
+      setOldPin('')
+      setNewPin('')
     } else {
-      setUploadErr(res.error || 'Gagal mengunggah bukti QC.')
+      setPinMsg(res.error || 'Gagal mengganti PIN.')
     }
+  }
+
+  const handleSavePayoutAndNotify = async () => {
+    if (!seller) return
+    setNotifyMsg(null)
+    const res = await onUpdateSellerMeta(seller.id, {
+      payoutAccount:
+        accountNumber.trim() && accountHolder.trim()
+          ? { bankName: bankName.trim() || 'BCA', accountNumber: accountNumber.trim(), accountHolder: accountHolder.trim() }
+          : null,
+      notifyWebhookUrl: webhookUrl.trim() || null,
+      telegramChatId: tgChatId.trim() || null,
+    })
+    setNotifyMsg(res.ok ? 'Pengaturan pencairan & notifikasi tersimpan di D1.' : res.error || 'Gagal menyimpan pengaturan.')
+  }
+
+  const handleTestNotify = async () => {
+    if (!seller) return
+    setNotifyMsg('Mengirim tes notifikasi…')
+    const res = await onTestNotify(seller.id)
+    if (res.ok) setNotifyMsg(`Terkirim via: ${(res.channels || []).join(', ')}!`)
+    else setNotifyMsg(res.error || res.errors?.join('; ') || 'Belum ada Webhook HTTPS / Telegram Chat ID yang aktif.')
   }
 
   const registerForm = showRegister && (
@@ -276,7 +349,6 @@ export function SellerDashboard({
     </div>
   )
 
-  // --- AUTH GATE WHEN NOT LOGGED IN ---
   if (!seller) {
     return (
       <div>
@@ -294,7 +366,7 @@ export function SellerDashboard({
         <div className="ledger" style={{ maxWidth: 520, display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div className="sec-h" style={{ marginBottom: 0 }}>
             <span>Masuk Dashboard Seller</span>
-            <span className="typed" style={{ fontSize: 11 }}>Session Cookie HttpOnly</span>
+            <span className="typed" style={{ fontSize: 11 }}>Rate-Limited · HttpOnly Cookie</span>
           </div>
           <div className="field-grid">
             <div>
@@ -353,14 +425,12 @@ export function SellerDashboard({
             </button>
           </div>
           <div className="hand-note">
-            Stok, harga sel, penerbitan QRIS nilai fix, dan upload bukti QC hanya bisa diubah oleh bengkel yang sudah login.
+            Data quote customer diisolasi hanya untuk bengkel yang login. Kamu bisa ganti PIN kapan saja di Pengaturan Bengkel.
           </div>
         </div>
       </div>
     )
   }
-
-  const newPackSvc = seller.services.find((s) => s.kind === 'new_pack')
 
   return (
     <div>
@@ -368,10 +438,13 @@ export function SellerDashboard({
         <div className="btn-row" style={{ alignItems: 'center' }}>
           <span className="mini-stamp">TERAUTENTIKASI</span>
           <strong className="typed" style={{ fontSize: 13 }}>
-            {seller.name} ({seller.city})
+            {seller.name} ({seller.city}) · ★ {seller.rating} ({seller.completedPacks} selesai)
           </strong>
+          <button type="button" className="btn sm ghost" onClick={() => setShowSettings((v) => !v)}>
+            {showSettings ? 'Tutup Pengaturan' : '⚙ Tarif, Rekening, Notifikasi & PIN'}
+          </button>
           <button type="button" className="btn sm ghost" onClick={() => void onLogoutSeller()}>
-            Ganti / Keluar Bengkel
+            Keluar
           </button>
         </div>
         <button type="button" className="btn sm red" onClick={() => setShowRegister((v) => !v)}>
@@ -381,25 +454,196 @@ export function SellerDashboard({
 
       {registerForm}
 
+      {showSettings && (
+        <div className="ledger" style={{ marginBottom: 16, display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div className="sec-h" style={{ marginBottom: 0 }}>
+            <span>Pengaturan Lengkap Bengkel · {seller.name}</span>
+            <span className="typed" style={{ fontSize: 11 }}>Tersimpan di Cloudflare D1</span>
+          </div>
+
+          {/* All 4 Services Rate Table */}
+          <div>
+            <div className="form-f" style={{ fontSize: 12, fontWeight: 800, marginBottom: 6 }}>
+              TARIF 4 LAYANAN BENGKEL
+            </div>
+            <table className="nota-table">
+              <thead>
+                <tr>
+                  <th>Layanan</th>
+                  <th>Biaya Dasar (Rp)</th>
+                  <th>Biaya / Sel (Rp)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {seller.services.map((svc) => (
+                  <tr key={svc.kind}>
+                    <td><strong>{svc.label}</strong></td>
+                    <td>
+                      <input
+                        className="nota-input"
+                        type="number"
+                        step={5000}
+                        value={svc.baseFeeIdr}
+                        onChange={(e) =>
+                          void onUpdateSellerMeta(seller.id, {
+                            serviceKind: svc.kind,
+                            baseFeeIdr: Math.max(0, Number(e.target.value) || 0),
+                          })
+                        }
+                      />
+                    </td>
+                    <td>
+                      <input
+                        className="nota-input"
+                        type="number"
+                        step={500}
+                        value={svc.perCellFeeIdr}
+                        onChange={(e) =>
+                          void onUpdateSellerMeta(seller.id, {
+                            serviceKind: svc.kind,
+                            perCellFeeIdr: Math.max(0, Number(e.target.value) || 0),
+                          })
+                        }
+                      />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {/* General workshop metadata */}
+          <div className="field-grid">
+            <div>
+              <label className="field-lbl">Estimasi Pengerjaan</label>
+              <input
+                className="nota-input"
+                value={seller.leadTime}
+                onChange={(e) => void onUpdateSellerMeta(seller.id, { leadTime: e.target.value })}
+              />
+            </div>
+            <div>
+              <label className="field-lbl">Garansi Bengkel</label>
+              <input
+                className="nota-input"
+                value={seller.warranty}
+                onChange={(e) => void onUpdateSellerMeta(seller.id, { warranty: e.target.value })}
+              />
+            </div>
+            <div>
+              <label className="field-lbl">Harga Dasar BMS (Rp)</label>
+              <input
+                className="nota-input"
+                type="number"
+                step={10000}
+                value={seller.bmsBasePriceIdr}
+                onChange={(e) => void onUpdateSellerMeta(seller.id, { bmsBasePriceIdr: Math.max(0, Number(e.target.value) || 0) })}
+              />
+            </div>
+            <div>
+              <label className="field-lbl">Paket Aksesori (Kabel/XT/Wrap, Rp)</label>
+              <input
+                className="nota-input"
+                type="number"
+                step={10000}
+                value={seller.accessoriesPackIdr}
+                onChange={(e) => void onUpdateSellerMeta(seller.id, { accessoriesPackIdr: Math.max(0, Number(e.target.value) || 0) })}
+              />
+            </div>
+          </div>
+
+          {/* Payout & Notifications */}
+          <div style={{ borderTop: '1px dashed var(--rule)', paddingTop: 10 }}>
+            <div className="form-f" style={{ fontSize: 12, fontWeight: 800, marginBottom: 6 }}>
+              REKENING PENCAIRAN ESCROW &amp; NOTIFIKASI OTOMATIS (WEBHOOK / TELEGRAM)
+            </div>
+            <div className="field-grid">
+              <div>
+                <label className="field-lbl">Bank / E-Wallet</label>
+                <input className="nota-input" placeholder="BCA / Mandiri / GoPay" value={bankName} onChange={(e) => setBankName(e.target.value)} />
+              </div>
+              <div>
+                <label className="field-lbl">Nomor Rekening</label>
+                <input className="nota-input" placeholder="1234567890" value={accountNumber} onChange={(e) => setAccountNumber(e.target.value)} />
+              </div>
+              <div>
+                <label className="field-lbl">Atas Nama</label>
+                <input className="nota-input" placeholder="Nama pemilik rekening" value={accountHolder} onChange={(e) => setAccountHolder(e.target.value)} />
+              </div>
+              <div>
+                <label className="field-lbl">Webhook HTTPS (Discord / Slack / n8n)</label>
+                <input
+                  className="nota-input"
+                  placeholder="https://discord.com/api/webhooks/..."
+                  value={webhookUrl}
+                  onChange={(e) => setWebhookUrl(e.target.value)}
+                />
+              </div>
+              <div>
+                <label className="field-lbl">Telegram Chat ID (Opsional)</label>
+                <input
+                  className="nota-input"
+                  placeholder="Mis. 123456789"
+                  value={tgChatId}
+                  onChange={(e) => setTgChatId(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="btn-row" style={{ marginTop: 8 }}>
+              <button type="button" className="btn sm" onClick={() => void handleSavePayoutAndNotify()}>
+                Simpan Rekening &amp; Notifikasi
+              </button>
+              <button type="button" className="btn sm ghost" onClick={() => void handleTestNotify()}>
+                Kirim Tes Notifikasi →
+              </button>
+            </div>
+            {notifyMsg && <div className="typed" style={{ fontSize: 11.5, marginTop: 6 }}>{notifyMsg}</div>}
+          </div>
+
+          {/* Change Workshop PIN */}
+          <div style={{ borderTop: '1px dashed var(--rule)', paddingTop: 10 }}>
+            <div className="form-f" style={{ fontSize: 12, fontWeight: 800, marginBottom: 6 }}>
+              GANTI PIN LOGIN BENGKEL
+            </div>
+            <div className="field-grid">
+              <div>
+                <label className="field-lbl">PIN Lama</label>
+                <input className="nota-input" type="password" placeholder="Default: 1234" value={oldPin} onChange={(e) => setOldPin(e.target.value)} />
+              </div>
+              <div>
+                <label className="field-lbl">PIN Baru (min. 4 karakter)</label>
+                <input className="nota-input" type="password" placeholder="PIN baru bengkel" value={newPin} onChange={(e) => setNewPin(e.target.value)} />
+              </div>
+            </div>
+            <div className="btn-row" style={{ marginTop: 8 }}>
+              <button type="button" className="btn sm red" onClick={() => void handleChangePin()}>
+                Perbarui PIN Bengkel
+              </button>
+            </div>
+            {pinMsg && <div className="typed" style={{ fontSize: 11.5, marginTop: 6 }}>{pinMsg}</div>}
+          </div>
+        </div>
+      )}
+
       <div className="two-col">
-        {/* Left: Manage Cell Stock & Services */}
+        {/* Left: Manage Cell Stock & Batch Notes */}
         <div className="col-stack">
           <div>
             <div className="sec-h">
-              <span>Stok Sel &amp; Harga · {seller.name}</span>
+              <span>Stok Sel, Harga &amp; Batch · {seller.name}</span>
               <button
                 type="button"
                 className="btn sm ghost"
                 onClick={() => setShowCustomCell((v) => !v)}
               >
-                {showCustomCell ? 'Tutup Editor Sel' : '+ Tambah Sel Custom'}
+                {showCustomCell ? 'Tutup Editor Sel' : '+ Tambah Sel Custom (D1)'}
               </button>
             </div>
 
             {showCustomCell && (
               <div className="ledger" style={{ marginBottom: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <div className="form-f" style={{ fontSize: 12, fontWeight: 800, letterSpacing: '0.05em' }}>
-                  EDITOR SEL CUSTOM LENGKAP (3D + KELISTRIKAN)
+                  EDITOR SEL CUSTOM LENGKAP (TERSIMPAN DI D1 UNTUK SEMUA PENGUNJUNG)
                 </div>
                 <div className="field-grid">
                   <div>
@@ -484,8 +728,8 @@ export function SellerDashboard({
                     </div>
                   </div>
                 </div>
-                <button type="button" className="btn sm" onClick={handleAddCell}>
-                  Simpan Sel Custom ke Katalog &amp; Stok →
+                <button type="button" className="btn sm" onClick={() => void handleAddCell()}>
+                  Simpan Sel Custom ke D1 &amp; Stok →
                 </button>
               </div>
             )}
@@ -494,8 +738,9 @@ export function SellerDashboard({
               <thead>
                 <tr>
                   <th>Tipe Sel</th>
-                  <th>Stok (pcs)</th>
-                  <th>Harga / sel (Rp)</th>
+                  <th>Stok</th>
+                  <th>Harga (Rp)</th>
+                  <th>Catatan Batch / IR</th>
                 </tr>
               </thead>
               <tbody>
@@ -513,8 +758,11 @@ export function SellerDashboard({
                           type="number"
                           min={0}
                           step={10}
+                          style={{ width: 68 }}
                           value={st.stockQty}
-                          onChange={(e) => onUpdateStock(seller.id, c.id, Math.max(0, Number(e.target.value) || 0), st.priceIdr)}
+                          onChange={(e) =>
+                            onUpdateStock(seller.id, c.id, Math.max(0, Number(e.target.value) || 0), st.priceIdr, st.batchNote)
+                          }
                         />
                       </td>
                       <td>
@@ -523,8 +771,19 @@ export function SellerDashboard({
                           type="number"
                           min={5000}
                           step={1000}
+                          style={{ width: 88 }}
                           value={st.priceIdr}
-                          onChange={(e) => onUpdateStock(seller.id, c.id, st.stockQty, Math.max(1000, Number(e.target.value) || 0))}
+                          onChange={(e) =>
+                            onUpdateStock(seller.id, c.id, st.stockQty, Math.max(1000, Number(e.target.value) || 0), st.batchNote)
+                          }
+                        />
+                      </td>
+                      <td>
+                        <input
+                          className="nota-input"
+                          placeholder="Batch 2026 · IR 12mΩ"
+                          value={st.batchNote || ''}
+                          onChange={(e) => onUpdateStock(seller.id, c.id, st.stockQty, st.priceIdr, e.target.value)}
                         />
                       </td>
                     </tr>
@@ -534,35 +793,8 @@ export function SellerDashboard({
             </table>
           </div>
 
-          <div className="field-grid">
-            <div>
-              <label className="field-lbl">Jasa Rakit Baru / sel (Rp)</label>
-              <input
-                className="nota-input"
-                type="number"
-                step={500}
-                value={newPackSvc?.perCellFeeIdr ?? 4500}
-                onChange={(e) =>
-                  onUpdateSellerMeta(seller.id, {
-                    serviceKind: 'new_pack',
-                    perCellFeeIdr: Math.max(0, Number(e.target.value) || 0),
-                  })
-                }
-              />
-            </div>
-            <div>
-              <label className="field-lbl">Estimasi Pengerjaan</label>
-              <input
-                className="nota-input"
-                type="text"
-                value={seller.leadTime}
-                onChange={(e) => onUpdateSellerMeta(seller.id, { leadTime: e.target.value })}
-              />
-            </div>
-          </div>
-
           <div className="hand-note">
-            Setiap perubahan stok &amp; tarif tersimpan di D1 dan langsung tampil live di halaman Rakit &amp; Quote pengunjung.
+            Semua stok, catatan batch, sel custom, tarif 4 layanan, dan pengaturan notifikasi tersimpan di D1 dan langsung aktif di halaman Rakit.
           </div>
         </div>
 

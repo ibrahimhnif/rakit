@@ -1,5 +1,5 @@
 import { DEFAULT_SELLERS } from '../src/core/catalog'
-import type { QuotePayment, QuoteRecord, Seller, ServiceKind } from '../src/core/types'
+import type { CellSpec, QuotePayment, QuoteRecord, Seller, SellerPayoutAccount, ServiceKind } from '../src/core/types'
 import {
   clearSessionCookieHeader,
   createSessionToken,
@@ -11,6 +11,7 @@ import {
   verifySessionToken,
 } from './auth'
 import { resolvePageMeta, rewriteHtmlHead } from './meta'
+import { dispatchSellerNotification, isSafeWebhookUrl } from './notify'
 import { buildBillId, createQrisBill, verifyInternalToken } from './pay'
 
 export interface Env {
@@ -21,7 +22,11 @@ export interface Env {
   PAY_URL?: string
   PAY_INTERNAL_TOKEN?: string
   SESSION_SECRET?: string
+  TELEGRAM_BOT_TOKEN?: string
 }
+
+const LOGIN_WINDOW_SEC = 600 // 10 minutes
+const LOGIN_MAX_ATTEMPTS = 5
 
 const json = (data: unknown, status = 200, extraHeaders?: Record<string, string>) =>
   new Response(JSON.stringify(data), {
@@ -30,6 +35,15 @@ const json = (data: unknown, status = 200, extraHeaders?: Record<string, string>
   })
 
 const sessionSecretOf = (env: Env) => env.SESSION_SECRET || 'rakit-local-dev-session-secret'
+
+function sanitizeSellerForPublic(seller: Seller, sessionSellerId: string | null): Seller {
+  if (sessionSellerId && seller.id === sessionSellerId) return seller
+  const { payoutAccount: _p, notifyWebhookUrl: _w, telegramChatId: _t, ...pub } = seller
+  void _p
+  void _w
+  void _t
+  return pub
+}
 
 async function ensureSeedSellers(env: Env): Promise<Seller[]> {
   const { results } = await env.DB.prepare('SELECT config_json FROM sellers ORDER BY completed_packs DESC').all<{
@@ -63,6 +77,17 @@ async function ensureSeedSellers(env: Env): Promise<Seller[]> {
   return DEFAULT_SELLERS
 }
 
+async function listCustomCells(env: Env): Promise<CellSpec[]> {
+  try {
+    const { results } = await env.DB.prepare('SELECT spec_json FROM custom_cells ORDER BY created_at DESC LIMIT 100').all<{
+      spec_json: string
+    }>()
+    return results.map((r) => JSON.parse(r.spec_json) as CellSpec)
+  } catch {
+    return []
+  }
+}
+
 interface QuoteRow {
   code: string
   seller_id: string
@@ -79,6 +104,9 @@ interface QuoteRow {
   tracking_number: string | null
   qc_proof_url: string | null
   qc_note: string | null
+  completed_at?: string | null
+  review_rating?: number | null
+  review_comment?: string | null
   payment_json: string | null
   created_at: string
   updated_at: string
@@ -106,7 +134,56 @@ function rowToQuote(row: QuoteRow, sellers: Seller[]): QuoteRecord {
     trackingNumber: row.tracking_number,
     qcProofUrl: row.qc_proof_url ?? null,
     qcNote: row.qc_note ?? null,
+    completedAt: row.completed_at ?? null,
+    reviewRating: row.review_rating ?? null,
+    reviewComment: row.review_comment ?? null,
     payment: row.payment_json ? (JSON.parse(row.payment_json) as QuotePayment) : null,
+  }
+}
+
+async function checkLoginRateLimit(env: Env, key: string): Promise<{ blocked: boolean; retryAfterSec: number }> {
+  const nowSec = Math.floor(Date.now() / 1000)
+  try {
+    const row = await env.DB.prepare('SELECT attempts, window_start FROM login_attempts WHERE key = ?')
+      .bind(key)
+      .first<{ attempts: number; window_start: number }>()
+    if (!row) return { blocked: false, retryAfterSec: 0 }
+    if (nowSec - row.window_start >= LOGIN_WINDOW_SEC) {
+      await env.DB.prepare('DELETE FROM login_attempts WHERE key = ?').bind(key).run()
+      return { blocked: false, retryAfterSec: 0 }
+    }
+    if (row.attempts >= LOGIN_MAX_ATTEMPTS) {
+      return { blocked: true, retryAfterSec: Math.max(1, LOGIN_WINDOW_SEC - (nowSec - row.window_start)) }
+    }
+    return { blocked: false, retryAfterSec: 0 }
+  } catch {
+    return { blocked: false, retryAfterSec: 0 }
+  }
+}
+
+async function recordFailedLogin(env: Env, key: string): Promise<void> {
+  const nowSec = Math.floor(Date.now() / 1000)
+  try {
+    const row = await env.DB.prepare('SELECT attempts, window_start FROM login_attempts WHERE key = ?')
+      .bind(key)
+      .first<{ attempts: number; window_start: number }>()
+    if (!row || nowSec - row.window_start >= LOGIN_WINDOW_SEC) {
+      await env.DB.prepare('INSERT OR REPLACE INTO login_attempts (key, attempts, window_start) VALUES (?, 1, ?)')
+        .bind(key, nowSec)
+        .run()
+    } else {
+      await env.DB.prepare('UPDATE login_attempts SET attempts = attempts + 1 WHERE key = ?').bind(key).run()
+    }
+  } catch {
+    // Table may not exist in older local setups
+  }
+}
+
+async function clearFailedLogins(env: Env, key: string): Promise<void> {
+  try {
+    await env.DB.prepare('DELETE FROM login_attempts WHERE key = ?').bind(key).run()
+  } catch {
+    // Ignore
   }
 }
 
@@ -149,7 +226,6 @@ async function issuePaymentForQuote(
     }
   }
 
-  // Record in D1 payments ledger (ignore if migration not yet applied in older local env)
   try {
     await env.DB.prepare(
       `UPDATE payments SET status = 'cancelled', updated_at = ? WHERE quote_code = ? AND status = 'pending'`,
@@ -198,20 +274,22 @@ async function deductStockOnPaid(env: Env, quote: QuoteRecord): Promise<void> {
     .run()
 }
 
-async function requireSellerAuth(request: Request, env: Env, targetSellerId: string): Promise<Response | null> {
+async function requireSellerAuth(request: Request, env: Env, targetSellerId?: string): Promise<{ sellerId: string } | Response> {
   const token = readCookie(request, SESSION_COOKIE)
   const session = await verifySessionToken(token, sessionSecretOf(env))
   if (!session) return json({ error: 'Silakan masuk ke akun bengkel terlebih dahulu.' }, 401)
-  if (session.sellerId !== targetSellerId) {
+  if (targetSellerId && session.sellerId !== targetSellerId) {
     return json({ error: 'Akses ditolak: sesi bengkel tidak cocok.' }, 403)
   }
-  return null
+  return { sellerId: session.sellerId }
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url)
     const isHttps = url.protocol === 'https:'
+    const paymentMode: 'live' | 'demo' = env.PAY_INTERNAL_TOKEN ? 'live' : 'demo'
+    const origin = (env.PUBLIC_ORIGIN || url.origin).replace(/\/+$/, '')
 
     // Serve SPA HTML with dynamic OG meta for /, /bengkel/*, and /pesanan/*
     if (!url.pathname.startsWith('/api/')) {
@@ -219,7 +297,7 @@ export default {
       if ((assetRes.headers.get('Content-Type') || '').includes('text/html')) {
         try {
           const sellers = await ensureSeedSellers(env)
-          const meta = resolvePageMeta(env.PUBLIC_ORIGIN || url.origin, url.pathname, sellers)
+          const meta = resolvePageMeta(origin, url.pathname, sellers)
           return rewriteHtmlHead(assetRes, meta)
         } catch (e) {
           console.error('meta rewrite fallback:', e)
@@ -229,46 +307,126 @@ export default {
     }
 
     try {
-      // GET /api/bootstrap -> sellers + recent quotes + active seller session
+      // GET /api/bootstrap -> public sellers + customCells; quotes ONLY for authenticated seller (privacy isolation!)
       if (url.pathname === '/api/bootstrap' && request.method === 'GET') {
         const sellers = await ensureSeedSellers(env)
-        const { results } = await env.DB.prepare('SELECT * FROM quotes ORDER BY created_at DESC LIMIT 30').all<QuoteRow>()
+        const customCells = await listCustomCells(env)
         const session = await verifySessionToken(readCookie(request, SESSION_COOKIE), sessionSecretOf(env))
+        const sessionSellerId = session?.sellerId ?? null
+
+        let sellerQuotes: QuoteRecord[] = []
+        if (sessionSellerId) {
+          const { results } = await env.DB.prepare('SELECT * FROM quotes WHERE seller_id = ? ORDER BY created_at DESC LIMIT 50')
+            .bind(sessionSellerId)
+            .all<QuoteRow>()
+          sellerQuotes = results.map((r) => rowToQuote(r, sellers))
+        }
+
         return json({
-          sellers,
-          quotes: results.map((r) => rowToQuote(r, sellers)),
-          sessionSellerId: session?.sellerId ?? null,
+          sellers: sellers.map((s) => sanitizeSellerForPublic(s, sessionSellerId)),
+          customCells,
+          quotes: sellerQuotes,
+          sessionSellerId,
+          paymentMode,
         })
       }
 
-      // GET /api/quotes/:code -> single quote lookup for /pesanan/:code permalink
+      // GET /api/quotes/:code -> single quote lookup for /pesanan/:code permalink & live QRIS polling
       const quoteGetMatch = url.pathname.match(/^\/api\/quotes\/([^/]+)$/)
       if (quoteGetMatch && request.method === 'GET') {
         const code = decodeURIComponent(quoteGetMatch[1])
         const sellers = await ensureSeedSellers(env)
         const row = await env.DB.prepare('SELECT * FROM quotes WHERE code = ?').bind(code).first<QuoteRow>()
         if (!row) return json({ error: 'Quote tidak ditemukan.' }, 404)
-        return json(rowToQuote(row, sellers))
+        return json({ ...rowToQuote(row, sellers), paymentMode })
       }
 
-      // POST /api/auth/login -> verify seller PIN and issue HttpOnly session cookie
+      // POST /api/auth/login -> rate-limited PIN verification + HttpOnly session cookie
       if (url.pathname === '/api/auth/login' && request.method === 'POST') {
         const body = (await request.json()) as { sellerId?: string; pin?: string }
         if (!body.sellerId || !body.pin) return json({ error: 'Pilih bengkel dan masukkan PIN.' }, 400)
+        const ip = request.headers.get('CF-Connecting-IP') || request.headers.get('X-Forwarded-For') || 'local'
+        const rlKey = `${ip}:${body.sellerId}`
+        const limit = await checkLoginRateLimit(env, rlKey)
+        if (limit.blocked) {
+          return json(
+            { error: `Terlalu banyak percobaan PIN salah. Coba lagi dalam ${Math.ceil(limit.retryAfterSec / 60)} menit.` },
+            429,
+            { 'Retry-After': String(limit.retryAfterSec) },
+          )
+        }
+
         await ensureSeedSellers(env)
         const row = await env.DB.prepare('SELECT id, pin_hash FROM sellers WHERE id = ?')
           .bind(body.sellerId)
           .first<{ id: string; pin_hash: string | null }>()
         if (!row) return json({ error: 'Bengkel tidak ditemukan.' }, 404)
         const ok = await verifyPin(body.pin, row.id, row.pin_hash)
-        if (!ok) return json({ error: 'PIN bengkel salah. (Bengkel demo: PIN 1234)' }, 401)
+        if (!ok) {
+          await recordFailedLogin(env, rlKey)
+          return json({ error: 'PIN bengkel salah. (Bengkel demo: PIN 1234)' }, 401)
+        }
+        await clearFailedLogins(env, rlKey)
         const token = await createSessionToken(row.id, sessionSecretOf(env))
         return json({ ok: true, sellerId: row.id }, 200, { 'Set-Cookie': sessionCookieHeader(token, isHttps) })
+      }
+
+      // POST /api/auth/change-pin -> authenticated seller rotates their workshop PIN
+      if (url.pathname === '/api/auth/change-pin' && request.method === 'POST') {
+        const auth = await requireSellerAuth(request, env)
+        if (auth instanceof Response) return auth
+        const body = (await request.json()) as { currentPin?: string; newPin?: string }
+        const newPin = (body.newPin || '').trim()
+        if (!body.currentPin || newPin.length < 4) {
+          return json({ error: 'Masukkan PIN lama dan PIN baru minimal 4 karakter.' }, 400)
+        }
+        const row = await env.DB.prepare('SELECT id, pin_hash FROM sellers WHERE id = ?')
+          .bind(auth.sellerId)
+          .first<{ id: string; pin_hash: string | null }>()
+        if (!row) return json({ error: 'Bengkel tidak ditemukan.' }, 404)
+        const valid = await verifyPin(body.currentPin, row.id, row.pin_hash)
+        if (!valid) return json({ error: 'PIN lama tidak cocok.' }, 401)
+        const nextHash = await hashPin(newPin, row.id)
+        await env.DB.prepare('UPDATE sellers SET pin_hash = ?, updated_at = ? WHERE id = ?')
+          .bind(nextHash, new Date().toISOString(), row.id)
+          .run()
+        return json({ ok: true })
       }
 
       // POST /api/auth/logout -> clear seller session cookie
       if (url.pathname === '/api/auth/logout' && request.method === 'POST') {
         return json({ ok: true }, 200, { 'Set-Cookie': clearSessionCookieHeader(isHttps) })
+      }
+
+      // POST /api/cells -> authenticated seller saves a custom cell spec to D1 (visible to all visitors!)
+      if (url.pathname === '/api/cells' && request.method === 'POST') {
+        const auth = await requireSellerAuth(request, env)
+        if (auth instanceof Response) return auth
+        const body = (await request.json()) as { cell?: CellSpec; stockQty?: number }
+        const cell = body.cell
+        if (!cell || !cell.id || !cell.name) return json({ error: 'Spesifikasi sel custom tidak lengkap.' }, 400)
+        const now = new Date().toISOString()
+        await env.DB.prepare(
+          `INSERT OR REPLACE INTO custom_cells (id, seller_id, spec_json, created_at) VALUES (?, ?, ?, ?)`,
+        )
+          .bind(cell.id, auth.sellerId, JSON.stringify({ ...cell, custom: true }), now)
+          .run()
+
+        // Also update the creator seller's stock in D1
+        const sellers = await ensureSeedSellers(env)
+        const seller = sellers.find((s) => s.id === auth.sellerId)
+        if (seller) {
+          seller.stock[cell.id] = {
+            cellId: cell.id,
+            stockQty: Math.max(0, Math.round(body.stockQty ?? 50)),
+            priceIdr: Math.max(1000, Math.round(cell.defaultPriceIdr || 45000)),
+            batchNote: 'Sel custom bengkel',
+          }
+          await env.DB.prepare('UPDATE sellers SET config_json = ?, updated_at = ? WHERE id = ?')
+            .bind(JSON.stringify(seller), now, seller.id)
+            .run()
+        }
+        return json({ ok: true, cell: { ...cell, custom: true } }, 201)
       }
 
       // POST /api/sellers -> register a new seller workshop with PIN & auto-login
@@ -305,7 +463,29 @@ export default {
         return json(seller, 201, { 'Set-Cookie': sessionCookieHeader(token, isHttps) })
       }
 
-      // POST /api/quotes -> create customer quote
+      // POST /api/sellers/:id/test-notify -> authenticated seller tests webhook/Telegram alerts
+      const testNotifyMatch = url.pathname.match(/^\/api\/sellers\/([^/]+)\/test-notify$/)
+      if (testNotifyMatch && request.method === 'POST') {
+        const id = decodeURIComponent(testNotifyMatch[1])
+        const auth = await requireSellerAuth(request, env, id)
+        if (auth instanceof Response) return auth
+        const sellers = await ensureSeedSellers(env)
+        const seller = sellers.find((s) => s.id === id)
+        if (!seller) return json({ error: 'Bengkel tidak ditemukan.' }, 404)
+        const res = await dispatchSellerNotification(
+          seller,
+          {
+            type: 'test',
+            title: `Tes Notifikasi · ${seller.name}`,
+            message: 'Koneksi notifikasi LiosRakit aktif! Kamu akan menerima alert otomatis setiap ada quote baru, pembayaran lunas, atau konfirmasi terima barang.',
+            url: `${origin}/bengkel/${encodeURIComponent(seller.slug)}`,
+          },
+          env.TELEGRAM_BOT_TOKEN,
+        )
+        return json({ ok: res.sent, ...res })
+      }
+
+      // POST /api/quotes -> create customer quote + notify seller non-blocking
       if (url.pathname === '/api/quotes' && request.method === 'POST') {
         const body = (await request.json()) as QuoteRecord
         const now = new Date().toISOString()
@@ -327,6 +507,26 @@ export default {
             now,
           )
           .run()
+
+        // Notify workshop in background
+        const sellers = await ensureSeedSellers(env)
+        const seller = sellers.find((s) => s.id === body.sellerId)
+        if (seller && (seller.notifyWebhookUrl || seller.telegramChatId)) {
+          const job = dispatchSellerNotification(
+            seller,
+            {
+              type: 'quote_created',
+              title: `Quote Baru #${body.code}`,
+              quoteCode: body.code,
+              message: `${body.customerName} (${body.customerWhatsapp}) mengajukan ${body.pack.series}S${body.pack.parallel}P ${body.cellSnapshot.shortName} · Estimasi Rp${Math.round(body.estimatedTotalIdr).toLocaleString('id-ID')}.`,
+              url: `${origin}/pesanan/${encodeURIComponent(body.code)}`,
+            },
+            env.TELEGRAM_BOT_TOKEN,
+          )
+          if (ctx) ctx.waitUntil(job)
+          else await job
+        }
+
         return json(body, 201)
       }
 
@@ -336,12 +536,11 @@ export default {
         const code = decodeURIComponent(fixMatch[1])
         const existing = await env.DB.prepare('SELECT * FROM quotes WHERE code = ?').bind(code).first<QuoteRow>()
         if (!existing) return json({ error: 'Quote tidak ditemukan.' }, 404)
-        const denied = await requireSellerAuth(request, env, existing.seller_id)
-        if (denied) return denied
+        const auth = await requireSellerAuth(request, env, existing.seller_id)
+        if (auth instanceof Response) return auth
 
         const body = (await request.json()) as { fixAmountIdr: number; shippingIdr: number; dealNote: string }
         const total = Math.round(body.fixAmountIdr + (body.shippingIdr || 0))
-        const origin = (env.PUBLIC_ORIGIN || url.origin).replace(/\/+$/, '')
         const countRow = await env.DB.prepare('SELECT COUNT(*) as c FROM payments WHERE quote_code = ?')
           .bind(code)
           .first<{ c: number }>()
@@ -374,7 +573,6 @@ export default {
         const existing = await env.DB.prepare('SELECT * FROM quotes WHERE code = ?').bind(code).first<QuoteRow>()
         if (!existing || existing.fix_amount_idr === null) return json({ error: 'Tagihan belum siap.' }, 400)
         const total = existing.fix_amount_idr + (existing.shipping_idr ?? 0)
-        const origin = (env.PUBLIC_ORIGIN || url.origin).replace(/\/+$/, '')
         const countRow = await env.DB.prepare('SELECT COUNT(*) as c FROM payments WHERE quote_code = ?')
           .bind(code)
           .first<{ c: number }>()
@@ -394,14 +592,82 @@ export default {
         return json(rowToQuote(updated!, sellers))
       }
 
+      // POST /api/quotes/:code/confirm-delivery -> customer releases escrow & rates workshop
+      const confirmMatch = url.pathname.match(/^\/api\/quotes\/([^/]+)\/confirm-delivery$/)
+      if (confirmMatch && request.method === 'POST') {
+        const code = decodeURIComponent(confirmMatch[1])
+        const existing = await env.DB.prepare('SELECT * FROM quotes WHERE code = ?').bind(code).first<QuoteRow>()
+        if (!existing) return json({ error: 'Quote tidak ditemukan.' }, 404)
+        if (existing.status === 'completed') {
+          const sellers = await ensureSeedSellers(env)
+          return json(rowToQuote(existing, sellers))
+        }
+        const body = (await request.json()) as { rating?: number; comment?: string }
+        const rating = Math.max(1, Math.min(5, Math.round(Number(body.rating) || 5)))
+        const comment = String(body.comment || '').trim().slice(0, 500)
+        const now = new Date().toISOString()
+
+        await env.DB.prepare(
+          `UPDATE quotes SET status = 'completed', completed_at = ?, review_rating = ?, review_comment = ?, updated_at = ? WHERE code = ?`,
+        )
+          .bind(now, rating, comment, now, code)
+          .run()
+
+        // Insert review & update seller rating + completedPacks
+        try {
+          await env.DB.prepare(
+            `INSERT OR REPLACE INTO seller_reviews (id, seller_id, quote_code, customer_name, rating, comment, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          )
+            .bind(`rev-${code}`, existing.seller_id, code, existing.customer_name, rating, comment, now)
+            .run()
+        } catch {
+          // Ignore if table missing
+        }
+
+        const sellers = await ensureSeedSellers(env)
+        const seller = sellers.find((s) => s.id === existing.seller_id)
+        if (seller) {
+          const prevCount = Math.max(0, seller.completedPacks)
+          const nextCount = prevCount + 1
+          const nextRating = Number(((seller.rating * Math.max(1, prevCount) + rating) / (Math.max(1, prevCount) + 1)).toFixed(2))
+          seller.completedPacks = nextCount
+          seller.rating = nextRating
+          await env.DB.prepare(
+            `UPDATE sellers SET completed_packs = ?, rating = ?, config_json = ?, updated_at = ? WHERE id = ?`,
+          )
+            .bind(nextCount, nextRating, JSON.stringify(seller), now, seller.id)
+            .run()
+
+          if (seller.notifyWebhookUrl || seller.telegramChatId) {
+            const job = dispatchSellerNotification(
+              seller,
+              {
+                type: 'delivery_confirmed',
+                title: `Escrow Selesai #${code} (★ ${rating}/5)`,
+                quoteCode: code,
+                message: `${existing.customer_name} mengonfirmasi pack diterima.${comment ? ` Ulasan: "${comment}"` : ''} Dana siap dicairkan ke rekening bengkel.`,
+                url: `${origin}/pesanan/${encodeURIComponent(code)}`,
+              },
+              env.TELEGRAM_BOT_TOKEN,
+            )
+            if (ctx) ctx.waitUntil(job)
+            else await job
+          }
+        }
+
+        const updated = await env.DB.prepare('SELECT * FROM quotes WHERE code = ?').bind(code).first<QuoteRow>()
+        return json(rowToQuote(updated!, sellers))
+      }
+
       // POST /api/quotes/:code/qc-media -> upload QC photo/video directly to Cloudflare R2 (authenticated)
       const mediaUpMatch = url.pathname.match(/^\/api\/quotes\/([^/]+)\/qc-media$/)
       if (mediaUpMatch && request.method === 'POST') {
         const code = decodeURIComponent(mediaUpMatch[1])
         const existing = await env.DB.prepare('SELECT * FROM quotes WHERE code = ?').bind(code).first<QuoteRow>()
         if (!existing) return json({ error: 'Quote tidak ditemukan.' }, 404)
-        const denied = await requireSellerAuth(request, env, existing.seller_id)
-        if (denied) return denied
+        const auth = await requireSellerAuth(request, env, existing.seller_id)
+        if (auth instanceof Response) return auth
         if (!env.FILES) return json({ error: 'Storage R2 belum aktif.' }, 503)
 
         const form = await request.formData()
@@ -438,8 +704,8 @@ export default {
         const code = decodeURIComponent(progMatch[1])
         const existing = await env.DB.prepare('SELECT * FROM quotes WHERE code = ?').bind(code).first<QuoteRow>()
         if (!existing) return json({ error: 'Quote tidak ditemukan.' }, 404)
-        const denied = await requireSellerAuth(request, env, existing.seller_id)
-        if (denied) return denied
+        const auth = await requireSellerAuth(request, env, existing.seller_id)
+        if (auth instanceof Response) return auth
 
         const body = (await request.json()) as {
           status: QuoteRecord['status']
@@ -464,20 +730,28 @@ export default {
         return json(rowToQuote(updated!, sellers))
       }
 
-      // PATCH /api/sellers/:id -> seller updates cell stock, price, or labor rate (authenticated)
+      // PATCH /api/sellers/:id -> full workshop profile, stock/batchNote, all 4 services, payout & notifications (authenticated)
       const sellerMatch = url.pathname.match(/^\/api\/sellers\/([^/]+)$/)
       if (sellerMatch && request.method === 'PATCH') {
         const id = decodeURIComponent(sellerMatch[1])
-        const denied = await requireSellerAuth(request, env, id)
-        if (denied) return denied
+        const auth = await requireSellerAuth(request, env, id)
+        if (auth instanceof Response) return auth
 
         const body = (await request.json()) as {
           cellId?: string
           stockQty?: number
           priceIdr?: number
+          batchNote?: string
           serviceKind?: ServiceKind
+          baseFeeIdr?: number
           perCellFeeIdr?: number
           leadTime?: string
+          warranty?: string
+          bmsBasePriceIdr?: number
+          accessoriesPackIdr?: number
+          payoutAccount?: SellerPayoutAccount | null
+          notifyWebhookUrl?: string | null
+          telegramChatId?: string | null
         }
         const sellers = await ensureSeedSellers(env)
         const seller = sellers.find((s) => s.id === id)
@@ -488,18 +762,46 @@ export default {
             cellId: body.cellId,
             stockQty: Math.max(0, Math.round(body.stockQty)),
             priceIdr: Math.max(1000, Math.round(body.priceIdr)),
-            batchNote: seller.stock[body.cellId]?.batchNote || 'Update stok bengkel',
+            batchNote:
+              typeof body.batchNote === 'string'
+                ? body.batchNote.slice(0, 120)
+                : seller.stock[body.cellId]?.batchNote || 'Update stok bengkel',
           }
         }
-        if (body.leadTime) seller.leadTime = body.leadTime
-        if (body.serviceKind && typeof body.perCellFeeIdr === 'number') {
+        if (typeof body.leadTime === 'string' && body.leadTime.trim()) seller.leadTime = body.leadTime.trim().slice(0, 60)
+        if (typeof body.warranty === 'string' && body.warranty.trim()) seller.warranty = body.warranty.trim().slice(0, 120)
+        if (typeof body.bmsBasePriceIdr === 'number') seller.bmsBasePriceIdr = Math.max(0, Math.round(body.bmsBasePriceIdr))
+        if (typeof body.accessoriesPackIdr === 'number') {
+          seller.accessoriesPackIdr = Math.max(0, Math.round(body.accessoriesPackIdr))
+        }
+        if (body.serviceKind) {
           seller.services = seller.services.map((svc) =>
-            svc.kind === body.serviceKind ? { ...svc, perCellFeeIdr: Math.max(0, Math.round(body.perCellFeeIdr!)) } : svc,
+            svc.kind === body.serviceKind
+              ? {
+                  ...svc,
+                  baseFeeIdr: typeof body.baseFeeIdr === 'number' ? Math.max(0, Math.round(body.baseFeeIdr)) : svc.baseFeeIdr,
+                  perCellFeeIdr:
+                    typeof body.perCellFeeIdr === 'number' ? Math.max(0, Math.round(body.perCellFeeIdr)) : svc.perCellFeeIdr,
+                }
+              : svc,
           )
         }
+        if (body.payoutAccount !== undefined) {
+          seller.payoutAccount = body.payoutAccount
+        }
+        if (body.notifyWebhookUrl !== undefined) {
+          const cleanUrl = (body.notifyWebhookUrl || '').trim()
+          if (cleanUrl && !isSafeWebhookUrl(cleanUrl)) {
+            return json({ error: 'Webhook URL harus menggunakan HTTPS publik yang valid.' }, 400)
+          }
+          seller.notifyWebhookUrl = cleanUrl || null
+        }
+        if (body.telegramChatId !== undefined) {
+          seller.telegramChatId = (body.telegramChatId || '').trim() || null
+        }
 
-        await env.DB.prepare('UPDATE sellers SET lead_time = ?, config_json = ?, updated_at = ? WHERE id = ?')
-          .bind(seller.leadTime, JSON.stringify(seller), new Date().toISOString(), seller.id)
+        await env.DB.prepare('UPDATE sellers SET lead_time = ?, warranty = ?, config_json = ?, updated_at = ? WHERE id = ?')
+          .bind(seller.leadTime, seller.warranty, JSON.stringify(seller), new Date().toISOString(), seller.id)
           .run()
         return json({ ok: true, seller })
       }
@@ -560,6 +862,23 @@ export default {
                 .run()
                 .catch(() => {})
               await deductStockOnPaid(env, quote)
+
+              const seller = sellers.find((s) => s.id === quote.sellerId)
+              if (seller && (seller.notifyWebhookUrl || seller.telegramChatId)) {
+                const job = dispatchSellerNotification(
+                  seller,
+                  {
+                    type: 'payment_paid',
+                    title: `LUNAS · Pesanan #${quote.code}`,
+                    quoteCode: quote.code,
+                    message: `Pembayaran QRIS Rp${received.toLocaleString('id-ID')} dari ${quote.customerName} terverifikasi! Stok sel otomatis terpotong, silakan mulai proses rakit.`,
+                    url: `${origin}/pesanan/${encodeURIComponent(quote.code)}`,
+                  },
+                  env.TELEGRAM_BOT_TOKEN,
+                )
+                if (ctx) ctx.waitUntil(job)
+                else await job
+              }
             }
           } else if (expired && p.status === 'pending') {
             p.status = 'expired'

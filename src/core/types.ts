@@ -95,6 +95,12 @@ export interface SellerServiceOffer {
   perCellFeeIdr: number
 }
 
+export interface SellerPayoutAccount {
+  bankName: string
+  accountNumber: string
+  accountHolder: string
+}
+
 export interface Seller {
   id: string
   slug: string
@@ -112,6 +118,9 @@ export interface Seller {
   nickelPriceMultiplier: number
   services: SellerServiceOffer[]
   stock: Record<string, SellerCellStock>
+  payoutAccount?: SellerPayoutAccount | null
+  notifyWebhookUrl?: string | null
+  telegramChatId?: string | null
 }
 
 export interface CellPlacement {
@@ -194,6 +203,7 @@ export type QuoteStatus =
   | 'paid_building'
   | 'qc_testing'
   | 'shipped'
+  | 'completed'
 
 export interface QuotePayment {
   billId: string
@@ -225,6 +235,9 @@ export interface QuoteRecord {
   trackingNumber: string | null
   qcProofUrl?: string | null
   qcNote?: string | null
+  completedAt?: string | null
+  reviewRating?: number | null
+  reviewComment?: string | null
   payment: QuotePayment | null
 }
 

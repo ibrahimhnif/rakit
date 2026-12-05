@@ -1,7 +1,6 @@
 import { useEffect, useRef, type MutableRefObject } from 'react'
 import * as THREE from 'three'
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
-import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js'
 import { BMS_MODELS, NICKEL_SPECS } from '../core/catalog'
 import type { BmsModelId, CellSpec, PackConfig, PackLayoutResult, ViewState } from '../core/types'
 
@@ -795,13 +794,11 @@ export function PackViewport3D({ pack, cell, layout, view, exportRef }: Props) {
 
   useEffect(() => {
     if (!exportRef) return
-    exportRef.current = () =>
-      new Promise<Blob>((resolve, reject) => {
-        const root = rootRef.current
-        if (!root) {
-          reject(new Error('Scene 3D belum siap.'))
-          return
-        }
+    exportRef.current = async () => {
+      const root = rootRef.current
+      if (!root) throw new Error('Scene 3D belum siap.')
+      const { GLTFExporter } = await import('three/addons/exporters/GLTFExporter.js')
+      return await new Promise<Blob>((resolve, reject) => {
         const exporter = new GLTFExporter()
         exporter.parse(
           root,
@@ -816,6 +813,7 @@ export function PackViewport3D({ pack, cell, layout, view, exportRef }: Props) {
           { binary: true },
         )
       })
+    }
     return () => {
       exportRef.current = null
     }

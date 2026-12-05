@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { renderSVG } from 'uqr'
 import { buildWhatsappQuoteUrl, formatIdr } from '../core/bom'
 import { evaluatePackElectrical } from '../core/electrical'
@@ -8,9 +8,12 @@ import type { QuoteRecord } from '../core/types'
 interface Props {
   quotes: QuoteRecord[]
   activeQuote: QuoteRecord | null
+  paymentMode: 'live' | 'demo'
   onSelectQuote: (code: string) => void
+  onPollQuote: (code: string) => Promise<void>
   onMarkPaid: (code: string) => void
   onRenewPayment: (code: string) => Promise<void>
+  onConfirmDelivery: (code: string, rating: number, comment: string) => Promise<void>
   onGoToSeller: () => void
   onToast: (msg: string) => void
 }
@@ -26,13 +29,40 @@ function isVideoUrl(url: string): boolean {
 export function DealPaymentView({
   quotes,
   activeQuote,
+  paymentMode,
   onSelectQuote,
+  onPollQuote,
   onMarkPaid,
   onRenewPayment,
+  onConfirmDelivery,
   onGoToSeller,
   onToast,
 }: Props) {
   const [renewing, setRenewing] = useState(false)
+  const [confirming, setConfirming] = useState(false)
+  const [rating, setRating] = useState(5)
+  const [reviewComment, setReviewComment] = useState('')
+
+  const isCompleted = activeQuote?.status === 'completed'
+  const isPaid =
+    activeQuote?.status === 'paid_building' ||
+    activeQuote?.status === 'qc_testing' ||
+    activeQuote?.status === 'shipped' ||
+    isCompleted
+  const fixReady = activeQuote?.fixAmountIdr !== null && activeQuote?.fixAmountIdr !== undefined
+  const isExpired =
+    activeQuote?.payment?.status === 'expired' ||
+    (!!activeQuote?.payment?.expiresAt && !isPaid && Date.parse(activeQuote.payment.expiresAt) < Date.now())
+
+  // Auto-poll GET /api/quotes/:code every 4s while waiting for QRIS payment confirmation
+  useEffect(() => {
+    if (!activeQuote || !fixReady || isPaid || isExpired) return
+    const code = activeQuote.code
+    const id = window.setInterval(() => {
+      void onPollQuote(code)
+    }, 4000)
+    return () => window.clearInterval(id)
+  }, [activeQuote, fixReady, isPaid, isExpired, onPollQuote])
 
   if (!activeQuote) {
     return (
@@ -44,13 +74,7 @@ export function DealPaymentView({
 
   const layout = buildPackLayout(activeQuote.pack, activeQuote.cellSnapshot)
   const electrical = evaluatePackElectrical(activeQuote.pack, activeQuote.cellSnapshot, layout)
-  const fixReady = activeQuote.fixAmountIdr !== null
   const grandTotal = (activeQuote.fixAmountIdr ?? activeQuote.estimatedTotalIdr) + (activeQuote.shippingIdr ?? 0)
-  const isPaid = activeQuote.status === 'paid_building' || activeQuote.status === 'qc_testing' || activeQuote.status === 'shipped'
-  const isExpired =
-    activeQuote.payment?.status === 'expired' ||
-    (!!activeQuote.payment?.expiresAt && !isPaid && Date.parse(activeQuote.payment.expiresAt) < Date.now())
-
   const permalink = `${window.location.origin}/pesanan/${encodeURIComponent(activeQuote.code)}`
 
   const waUrl = buildWhatsappQuoteUrl({
@@ -82,6 +106,13 @@ export function DealPaymentView({
     setRenewing(false)
   }
 
+  const handleConfirmDelivery = async () => {
+    setConfirming(true)
+    await onConfirmDelivery(activeQuote.code, rating, reviewComment.trim())
+    setConfirming(false)
+    setReviewComment('')
+  }
+
   return (
     <div>
       {quotes.length > 1 && (
@@ -103,7 +134,9 @@ export function DealPaymentView({
         <div className="st-item done">1. Quote 3D Masuk</div>
         <div className={`st-item ${fixReady || isPaid ? 'done' : 'curr'}`}>2. Nego di WhatsApp</div>
         <div className={`st-item ${isPaid ? 'done' : fixReady ? 'curr' : ''}`}>3. Bayar Nilai Fix</div>
-        <div className={`st-item ${isPaid ? 'curr' : ''}`}>4. Dirakit &amp; Video QC</div>
+        <div className={`st-item ${isCompleted ? 'done' : isPaid ? 'curr' : ''}`}>
+          {isCompleted ? '4. Selesai & Escrow Cair' : '4. Dirakit & Video QC'}
+        </div>
       </div>
 
       <div className="two-col">
@@ -175,7 +208,7 @@ export function DealPaymentView({
               TAGIHAN NILAI FIX · PERANTARA RAKIT
             </span>
             <span className={`stamp ${isPaid ? 'ok' : ''}`} style={{ fontSize: 12, padding: '2px 7px' }}>
-              {isPaid ? 'LUNAS' : isExpired ? 'KEDALUWARSA' : fixReady ? 'NILAI FIX' : 'MENUNGGU FIX'}
+              {isCompleted ? 'SELESAI' : isPaid ? 'LUNAS' : isExpired ? 'KEDALUWARSA' : fixReady ? 'NILAI FIX' : 'MENUNGGU FIX'}
             </span>
           </div>
 
@@ -207,19 +240,27 @@ export function DealPaymentView({
 
           {fixReady && !isPaid && qrSvg && (
             <div className="qris-box">
-              <div className="form-f" style={{ fontSize: 13, fontWeight: 800, letterSpacing: '0.06em' }}>
-                QRIS · PAY.LIOSTECH.ID ({activeQuote.payment?.billId})
+              <div style={{ display: 'flex', justifyContent: 'space-between', width: '100%', alignItems: 'center' }}>
+                <span className="form-f" style={{ fontSize: 12.5, fontWeight: 800, letterSpacing: '0.06em' }}>
+                  QRIS · PAY.LIOSTECH.ID ({activeQuote.payment?.billId})
+                </span>
+                <span className="mini-stamp">{paymentMode === 'live' ? 'LIVE' : 'DEMO'}</span>
               </div>
               {isExpired ? (
                 <div className="typed" style={{ fontSize: 12, color: 'var(--stamp)' }}>
                   QRIS tagihan sudah kedaluwarsa. Klik tombol di bawah untuk menerbitkan QRIS baru.
                 </div>
               ) : (
-                <div
-                  style={{ width: 170, height: 170 }}
-                  // SVG generated deterministically by `uqr` from the QRIS string
-                  dangerouslySetInnerHTML={{ __html: qrSvg }}
-                />
+                <>
+                  <div
+                    style={{ width: 170, height: 170 }}
+                    // SVG generated deterministically by `uqr` from the QRIS string
+                    dangerouslySetInnerHTML={{ __html: qrSvg }}
+                  />
+                  <div className="typed" style={{ fontSize: 11, opacity: 0.78 }}>
+                    Memantau status pembayaran otomatis setiap 4 detik…
+                  </div>
+                </>
               )}
               <div className="btn-row" style={{ width: '100%' }}>
                 {isExpired ? (
@@ -228,9 +269,11 @@ export function DealPaymentView({
                   </button>
                 ) : (
                   <>
-                    <button type="button" className="btn full red" onClick={() => onMarkPaid(activeQuote.code)}>
-                      Konfirmasi Pembayaran QRIS (Simulasi) →
-                    </button>
+                    {paymentMode === 'demo' && (
+                      <button type="button" className="btn full red" onClick={() => onMarkPaid(activeQuote.code)}>
+                        Konfirmasi Pembayaran QRIS (Simulasi) →
+                      </button>
+                    )}
                     <button type="button" className="btn sm ghost" disabled={renewing} onClick={() => void handleRenew()}>
                       {renewing ? 'Memperbarui…' : 'Perbarui QRIS'}
                     </button>
@@ -243,11 +286,13 @@ export function DealPaymentView({
           {isPaid && (
             <div className="wa-slip" style={{ borderStyle: 'solid' }}>
               <b>
-                {activeQuote.status === 'shipped'
-                  ? 'Pack Dikirim · Cek Resi'
-                  : activeQuote.status === 'qc_testing'
-                    ? 'Lolos Tes Voltase & QC'
-                    : 'Pembayaran Terverifikasi (Escrow Rakit)'}
+                {isCompleted
+                  ? 'Transaksi Selesai · Escrow Dicairkan ke Bengkel'
+                  : activeQuote.status === 'shipped'
+                    ? 'Pack Dikirim · Cek Resi'
+                    : activeQuote.status === 'qc_testing'
+                      ? 'Lolos Tes Voltase & QC'
+                      : 'Pembayaran Terverifikasi (Escrow Rakit)'}
               </b>
               <div className="typed" style={{ fontSize: 12 }}>
                 {activeQuote.qcNote ? (
@@ -283,7 +328,51 @@ export function DealPaymentView({
                     </a>
                   </div>
                 )}
+
+                {isCompleted && activeQuote.reviewRating && (
+                  <div style={{ marginTop: 8, paddingTop: 6, borderTop: '1px dashed var(--rule)' }}>
+                    <strong>Ulasanmu: {'★'.repeat(activeQuote.reviewRating)} ({activeQuote.reviewRating}/5)</strong>
+                    {activeQuote.reviewComment && <div>&ldquo;{activeQuote.reviewComment}&rdquo;</div>}
+                  </div>
+                )}
               </div>
+            </div>
+          )}
+
+          {/* Customer Escrow Confirmation & Review */}
+          {isPaid && !isCompleted && (
+            <div style={{ borderTop: '1.5px dashed var(--rule)', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div className="form-f" style={{ fontSize: 12.5, fontWeight: 800, letterSpacing: '0.05em' }}>
+                KONFIRMASI PACK DITERIMA &amp; CAIRKAN ESCROW
+              </div>
+              <div className="btn-row" style={{ alignItems: 'center' }}>
+                <span className="typed" style={{ fontSize: 12 }}>Rating Bengkel:</span>
+                {[1, 2, 3, 4, 5].map((star) => (
+                  <button
+                    key={star}
+                    type="button"
+                    className={`btn sm ${rating >= star ? '' : 'ghost'}`}
+                    style={{ padding: '2px 7px' }}
+                    onClick={() => setRating(star)}
+                  >
+                    ★{star}
+                  </button>
+                ))}
+              </div>
+              <input
+                className="nota-input"
+                placeholder="Ulasan singkat hasil rakitan & packing (opsional)..."
+                value={reviewComment}
+                onChange={(e) => setReviewComment(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn full"
+                disabled={confirming}
+                onClick={() => void handleConfirmDelivery()}
+              >
+                {confirming ? 'Menyelesaikan Escrow…' : 'Konfirmasi Pack Diterima & Cairkan Dana →'}
+              </button>
             </div>
           )}
         </div>

@@ -2,12 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CustomerBuilder } from './components/CustomerBuilder'
 import { DealPaymentView } from './components/DealPaymentView'
 import { McpCopilotDrawer } from './components/McpCopilotDrawer'
-import { SellerDashboard } from './components/SellerDashboard'
+import { SellerDashboard, type SellerMetaPatch } from './components/SellerDashboard'
 import { estimateSellerQuote } from './core/bom'
+import { DEFAULT_CELLS } from './core/catalog'
 import { evaluatePackElectrical } from './core/electrical'
 import { buildPackLayout } from './core/layout'
 import {
   buildDemoQrisPayload,
+  changePinWorker,
+  confirmDeliveryWorker,
   createInitialState,
   fetchBootstrapFromWorker,
   fetchQuoteByCodeWorker,
@@ -16,18 +19,35 @@ import {
   logoutSellerWorker,
   patchSellerStockWorker,
   persistState,
+  postCustomCellWorker,
   postFixPriceToWorker,
   postQuoteProgressWorker,
   postQuoteToWorker,
   postRegisterSellerWorker,
   renewPaymentWorker,
+  testSellerNotifyWorker,
   uploadQcMediaWorker,
   type RakitState,
 } from './core/store'
-import type { CellSpec, PackConfig, QuoteRecord, Seller, ServiceKind, ViewState } from './core/types'
+import type { CellSpec, PackConfig, QuoteRecord, Seller, ViewState } from './core/types'
 import { connectLocalMcpRelay, createRakitMcpTools, mountClientSideMcp, type RelayStatus } from './mcp/webmcp'
 
 type MainTab = 'customer' | 'deal' | 'seller'
+
+function mergeCells(localCells: CellSpec[], remoteCustom: CellSpec[] = []): CellSpec[] {
+  const byId = new Map<string, CellSpec>()
+  for (const c of DEFAULT_CELLS) byId.set(c.id, c)
+  for (const c of localCells) byId.set(c.id, c)
+  for (const c of remoteCustom) byId.set(c.id, c)
+  return [...byId.values()]
+}
+
+function mergeQuotes(localQuotes: QuoteRecord[], remoteQuotes: QuoteRecord[]): QuoteRecord[] {
+  const byCode = new Map<string, QuoteRecord>()
+  for (const q of localQuotes) byCode.set(q.code, q)
+  for (const q of remoteQuotes) byCode.set(q.code, q)
+  return [...byCode.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+}
 
 function parseRoute(pathname: string, search: string): {
   tab: MainTab
@@ -79,58 +99,70 @@ export function App() {
     }
   }, [])
 
-  const applyRoute = useCallback((pathname: string, search: string, sellersList?: Seller[]) => {
-    const r = parseRoute(pathname, search)
-    setTab(r.tab)
-    if (r.bengkelSlug) {
-      const list = sellersList ?? stateRef.current.sellers
-      const found = list.find((s) => s.slug === r.bengkelSlug || s.id === r.bengkelSlug)
-      if (found) {
-        setState((prev) => ({ ...prev, selectedSellerId: found.id }))
-      }
-    }
-    if (r.quoteCode) {
-      const code = r.quoteCode
-      setState((prev) => ({ ...prev, activeQuoteCode: code }))
-      void fetchQuoteByCodeWorker(code).then((remoteQuote) => {
-        if (!remoteQuote) return
-        setState((prev) => {
-          const exists = prev.quotes.some((q) => q.code === remoteQuote.code)
-          return {
-            ...prev,
-            quotes: exists
-              ? prev.quotes.map((q) => (q.code === remoteQuote.code ? remoteQuote : q))
-              : [remoteQuote, ...prev.quotes],
-            activeQuoteCode: remoteQuote.code,
-          }
-        })
-      })
-    }
+  const syncBootstrap = useCallback(async () => {
+    const remote = await fetchBootstrapFromWorker()
+    if (!remote) return null
+    setState((prev) => ({
+      ...prev,
+      sellers: remote.sellers.length ? remote.sellers : prev.sellers,
+      cells: mergeCells(prev.cells, remote.customCells),
+      quotes: remote.quotes.length ? mergeQuotes(prev.quotes, remote.quotes) : prev.quotes,
+      sessionSellerId: remote.sessionSellerId ?? null,
+      paymentMode: remote.paymentMode ?? prev.paymentMode,
+      apiConnected: true,
+    }))
+    return remote
   }, [])
 
-  // Persist local state
+  const pollQuoteByCode = useCallback(async (code: string) => {
+    const remoteQuote = await fetchQuoteByCodeWorker(code)
+    if (!remoteQuote) return
+    const { paymentMode: pm, ...quote } = remoteQuote
+    setState((prev) => {
+      const exists = prev.quotes.some((q) => q.code === quote.code)
+      return {
+        ...prev,
+        paymentMode: pm ?? prev.paymentMode,
+        quotes: exists
+          ? prev.quotes.map((q) => (q.code === quote.code ? quote : q))
+          : [quote, ...prev.quotes],
+      }
+    })
+  }, [])
+
+  const applyRoute = useCallback(
+    (pathname: string, search: string, sellersList?: Seller[]) => {
+      const r = parseRoute(pathname, search)
+      setTab(r.tab)
+      if (r.bengkelSlug) {
+        const list = sellersList ?? stateRef.current.sellers
+        const found = list.find((s) => s.slug === r.bengkelSlug || s.id === r.bengkelSlug)
+        if (found) {
+          setState((prev) => ({ ...prev, selectedSellerId: found.id }))
+        }
+      }
+      if (r.quoteCode) {
+        const code = r.quoteCode
+        setState((prev) => ({ ...prev, activeQuoteCode: code }))
+        void pollQuoteByCode(code)
+      }
+    },
+    [pollQuoteByCode],
+  )
+
   useEffect(() => {
     persistState(state)
   }, [state])
 
-  // Initial route + Worker bootstrap + popstate navigation
   useEffect(() => {
     applyRoute(window.location.pathname, window.location.search)
-    void fetchBootstrapFromWorker().then((remote) => {
-      if (!remote) return
-      setState((prev) => ({
-        ...prev,
-        sellers: remote.sellers.length ? remote.sellers : prev.sellers,
-        quotes: remote.quotes.length ? remote.quotes : prev.quotes,
-        sessionSellerId: remote.sessionSellerId ?? prev.sessionSellerId,
-        apiConnected: true,
-      }))
-      applyRoute(window.location.pathname, window.location.search, remote.sellers)
+    void syncBootstrap().then((remote) => {
+      if (remote) applyRoute(window.location.pathname, window.location.search, remote.sellers)
     })
     const onPop = () => applyRoute(window.location.pathname, window.location.search)
     window.addEventListener('popstate', onPop)
     return () => window.removeEventListener('popstate', onPop)
-  }, [applyRoute])
+  }, [applyRoute, syncBootstrap])
 
   const selectedSeller = useMemo(
     () => state.sellers.find((s) => s.id === state.selectedSellerId) ?? state.sellers[0],
@@ -193,10 +225,12 @@ export function App() {
       }
       if (!res.ok) return { ok: false, error: res.error || 'PIN bengkel salah.' }
       setState((prev) => ({ ...prev, sessionSellerId: res.sellerId ?? sellerId }))
+      // Re-bootstrap so the logged-in seller receives their isolated quotes & private settings
+      await syncBootstrap()
       showToast('Berhasil masuk ke Dashboard Bengkel.')
       return { ok: true }
     },
-    [showToast],
+    [showToast, syncBootstrap],
   )
 
   const logoutSeller = useCallback(async () => {
@@ -205,31 +239,49 @@ export function App() {
     showToast('Keluar dari sesi bengkel.')
   }, [showToast])
 
-  const updateSellerStock = useCallback((sellerId: string, cellId: string, stockQty: number, priceIdr: number) => {
-    setState((prev) => ({
-      ...prev,
-      sellers: prev.sellers.map((s) =>
-        s.id !== sellerId
-          ? s
-          : {
-              ...s,
-              stock: {
-                ...s.stock,
-                [cellId]: {
-                  cellId,
-                  stockQty,
-                  priceIdr,
-                  batchNote: s.stock[cellId]?.batchNote || 'Update stok bengkel',
+  const changePin = useCallback(
+    async (currentPin: string, newPin: string): Promise<{ ok: boolean; error?: string }> => {
+      const res = await changePinWorker(currentPin, newPin)
+      if (res.offline) {
+        if (newPin.trim().length < 4) return { ok: false, error: 'PIN baru minimal 4 karakter.' }
+        showToast('PIN diperbarui (mode lokal).')
+        return { ok: true }
+      }
+      if (!res.ok) return { ok: false, error: res.error }
+      showToast('PIN bengkel berhasil diperbarui di D1.')
+      return { ok: true }
+    },
+    [showToast],
+  )
+
+  const updateSellerStock = useCallback(
+    (sellerId: string, cellId: string, stockQty: number, priceIdr: number, batchNote?: string) => {
+      setState((prev) => ({
+        ...prev,
+        sellers: prev.sellers.map((s) =>
+          s.id !== sellerId
+            ? s
+            : {
+                ...s,
+                stock: {
+                  ...s.stock,
+                  [cellId]: {
+                    cellId,
+                    stockQty,
+                    priceIdr,
+                    batchNote: batchNote ?? s.stock[cellId]?.batchNote ?? 'Update stok bengkel',
+                  },
                 },
               },
-            },
-      ),
-    }))
-    void patchSellerStockWorker(sellerId, { cellId, stockQty, priceIdr })
-  }, [])
+        ),
+      }))
+      void patchSellerStockWorker(sellerId, { cellId, stockQty, priceIdr, batchNote })
+    },
+    [],
+  )
 
   const updateSellerMeta = useCallback(
-    (sellerId: string, patch: { leadTime?: string; perCellFeeIdr?: number; serviceKind?: ServiceKind }) => {
+    async (sellerId: string, patch: SellerMetaPatch): Promise<{ ok: boolean; error?: string }> => {
       setState((prev) => ({
         ...prev,
         sellers: prev.sellers.map((s) => {
@@ -237,25 +289,42 @@ export function App() {
           return {
             ...s,
             leadTime: patch.leadTime ?? s.leadTime,
-            services:
-              patch.serviceKind && typeof patch.perCellFeeIdr === 'number'
-                ? s.services.map((svc) =>
-                    svc.kind === patch.serviceKind ? { ...svc, perCellFeeIdr: patch.perCellFeeIdr! } : svc,
-                  )
-                : s.services,
+            warranty: patch.warranty ?? s.warranty,
+            bmsBasePriceIdr: patch.bmsBasePriceIdr ?? s.bmsBasePriceIdr,
+            accessoriesPackIdr: patch.accessoriesPackIdr ?? s.accessoriesPackIdr,
+            payoutAccount: patch.payoutAccount !== undefined ? patch.payoutAccount : s.payoutAccount,
+            notifyWebhookUrl: patch.notifyWebhookUrl !== undefined ? patch.notifyWebhookUrl : s.notifyWebhookUrl,
+            telegramChatId: patch.telegramChatId !== undefined ? patch.telegramChatId : s.telegramChatId,
+            services: patch.serviceKind
+              ? s.services.map((svc) =>
+                  svc.kind === patch.serviceKind
+                    ? {
+                        ...svc,
+                        baseFeeIdr: patch.baseFeeIdr ?? svc.baseFeeIdr,
+                        perCellFeeIdr: patch.perCellFeeIdr ?? svc.perCellFeeIdr,
+                      }
+                    : svc,
+                )
+              : s.services,
           }
         }),
       }))
-      void patchSellerStockWorker(sellerId, patch)
+      return await patchSellerStockWorker(sellerId, patch)
     },
     [],
   )
 
+  const testSellerNotify = useCallback(async (sellerId: string) => {
+    const res = await testSellerNotifyWorker(sellerId)
+    if (res.offline) return { ok: false, error: 'Tes notifikasi hanya berjalan saat terhubung ke Cloudflare Worker.' }
+    return res
+  }, [])
+
   const addCustomCell = useCallback(
-    (cell: CellSpec, stockQty: number, sellerId: string) => {
+    async (cell: CellSpec, stockQty: number, sellerId: string) => {
       setState((prev) => ({
         ...prev,
-        cells: [...prev.cells, cell],
+        cells: mergeCells(prev.cells, [cell]),
         sellers: prev.sellers.map((s) =>
           s.id !== sellerId
             ? s
@@ -268,8 +337,8 @@ export function App() {
               },
         ),
       }))
-      void patchSellerStockWorker(sellerId, { cellId: cell.id, stockQty, priceIdr: cell.defaultPriceIdr })
-      showToast(`Sel ${cell.shortName} ditambahkan ke katalog & stok bengkel.`)
+      await postCustomCellWorker(cell, stockQty)
+      showToast(`Sel custom ${cell.shortName} disimpan ke D1 & stok bengkel!`)
     },
     [showToast],
   )
@@ -366,7 +435,6 @@ export function App() {
         showToast(`QRIS baru diterbitkan (${updated.payment?.billId}).`)
         return
       }
-      // Local fallback
       const now = new Date().toISOString()
       setState((prev) => ({
         ...prev,
@@ -380,6 +448,31 @@ export function App() {
       showToast('QRIS baru diterbitkan (mode lokal).')
     },
     [showToast],
+  )
+
+  const confirmDelivery = useCallback(
+    async (code: string, rating: number, comment: string) => {
+      const updated = await confirmDeliveryWorker(code, { rating, comment })
+      const now = new Date().toISOString()
+      setState((prev) => ({
+        ...prev,
+        quotes: prev.quotes.map((q) =>
+          q.code !== code
+            ? q
+            : updated ?? {
+                ...q,
+                status: 'completed',
+                completedAt: now,
+                reviewRating: rating,
+                reviewComment: comment,
+                updatedAt: now,
+              },
+        ),
+      }))
+      if (updated) void syncBootstrap()
+      showToast(`Escrow #${code} selesai! Terima kasih atas ulasan ★${rating}/5.`)
+    },
+    [showToast, syncBootstrap],
   )
 
   const registerSeller = useCallback(
@@ -512,7 +605,6 @@ export function App() {
     }))
   }, [])
 
-  // Mount Client-Side WebMCP + window.__RAKIT_MCP__ + postMessage JSON-RPC bridge
   const mcpTools = useMemo(
     () =>
       createRakitMcpTools({
@@ -531,7 +623,6 @@ export function App() {
 
   useEffect(() => mountClientSideMcp(mcpTools), [mcpTools])
 
-  // Optional WebSocket bridge to local stdio MCP relay (`node scripts/mcp-relay.mjs`)
   useEffect(() => {
     if (!relayEnabled) {
       setRelayStatus('disconnected')
@@ -553,9 +644,11 @@ export function App() {
     tab === 'customer'
       ? 'PERANTARA HOBI'
       : tab === 'deal'
-        ? activeQuote?.status === 'paid_building' || activeQuote?.status === 'qc_testing' || activeQuote?.status === 'shipped'
-          ? 'LUNAS'
-          : 'TAGIHAN FIX'
+        ? activeQuote?.status === 'completed'
+          ? 'SELESAI'
+          : activeQuote?.status === 'paid_building' || activeQuote?.status === 'qc_testing' || activeQuote?.status === 'shipped'
+            ? 'LUNAS'
+            : 'TAGIHAN FIX'
         : 'DASHBOARD BENGKEL'
 
   return (
@@ -608,7 +701,7 @@ export function App() {
               <h1 className="lh-title">LIOSRAKIT · NOTA KONTAN</h1>
               <span className="lh-sub">Perantara rakit, repack &amp; servis baterai penghobi</span>
             </div>
-            <div className={`stamp ${stampText === 'LUNAS' ? 'ok' : ''}`}>{stampText}</div>
+            <div className={`stamp ${stampText === 'LUNAS' || stampText === 'SELESAI' ? 'ok' : ''}`}>{stampText}</div>
           </div>
 
           {tab === 'customer' && (
@@ -634,12 +727,15 @@ export function App() {
             <DealPaymentView
               quotes={state.quotes}
               activeQuote={activeQuote}
+              paymentMode={state.paymentMode}
               onSelectQuote={(code) => {
                 setState((prev) => ({ ...prev, activeQuoteCode: code }))
                 pushPath(`/pesanan/${encodeURIComponent(code)}`)
               }}
+              onPollQuote={pollQuoteByCode}
               onMarkPaid={markQuotePaid}
               onRenewPayment={renewPayment}
+              onConfirmDelivery={confirmDelivery}
               onGoToSeller={() => navigateTab('seller')}
               onToast={showToast}
             />
@@ -653,8 +749,10 @@ export function App() {
               sessionSellerId={state.sessionSellerId}
               onLoginSeller={loginSeller}
               onLogoutSeller={logoutSeller}
+              onChangePin={changePin}
               onUpdateStock={updateSellerStock}
               onUpdateSellerMeta={updateSellerMeta}
+              onTestNotify={testSellerNotify}
               onAddCustomCell={addCustomCell}
               onRegisterSeller={registerSeller}
               onSendFixPrice={sendFixPrice}
@@ -679,10 +777,14 @@ export function App() {
 
       <footer className="desk-foot">
         <span>
-          <strong>LiosRakit</strong> · Bagian dari ekosistem <strong>liostech.id</strong> (bersama LiosPrint)
+          <strong>LiosRakit</strong> · Bagian dari ekosistem <strong>liostech.id</strong> (bersama{' '}
+          <a href="https://print.liostech.id" target="_blank" rel="noreferrer" style={{ color: 'inherit' }}>
+            LiosPrint
+          </a>
+          )
         </span>
         <span className="typed">
-          {state.apiConnected ? 'Worker D1 + R2 Terhubung' : 'Mode Lokal + Siap Deploy Cloudflare D1/R2'}
+          {state.apiConnected ? `Worker D1 + R2 Terhubung (${state.paymentMode.toUpperCase()})` : 'Mode Lokal + Siap Deploy Cloudflare D1/R2'}
         </span>
       </footer>
 
