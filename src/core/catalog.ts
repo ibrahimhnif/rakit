@@ -1,4 +1,4 @@
-import type { CellSpec, NickelSpec, NickelSpecId, PackConfig, Seller } from './types'
+import type { BmsModelId, BmsModelSpec, CellSpec, NickelSpec, NickelSpecId, PackConfig, Seller } from './types'
 
 export const DEFAULT_CELLS: CellSpec[] = [
   {
@@ -172,6 +172,69 @@ export const NICKEL_SPECS: Record<NickelSpecId, NickelSpec> = {
   },
 }
 
+export const BMS_MODELS: Record<BmsModelId, BmsModelSpec> = {
+  'jbd-smart': {
+    id: 'jbd-smart',
+    name: 'JBD Smart BMS (Bluetooth)',
+    shortName: 'JBD Smart',
+    tagline: 'Heatsink aluminium biru-silver + modul BT + probe suhu NTC',
+    smartBluetooth: true,
+    activeBalanceA: 0.1,
+    waterproof: false,
+    priceMultiplier: 1.0,
+    minAmps: 20,
+    maxAmps: 100,
+    baseWidthMm: 64,
+    baseHeightMm: 48,
+    depthMm: 11,
+  },
+  'daly-red': {
+    id: 'daly-red',
+    name: 'Daly Waterproof BMS (Merah)',
+    shortName: 'Daly Red',
+    tagline: 'Casing aluminium merah anodized tahan air + potting epoxy',
+    smartBluetooth: true,
+    activeBalanceA: 0.05,
+    waterproof: true,
+    priceMultiplier: 1.08,
+    minAmps: 20,
+    maxAmps: 120,
+    baseWidthMm: 72,
+    baseHeightMm: 50,
+    depthMm: 13,
+  },
+  'jk-active': {
+    id: 'jk-active',
+    name: 'JK Smart Active Balancer BMS',
+    shortName: 'JK Active',
+    tagline: 'Chassis sirip hitam panjang + active balancer 1A–2A + tombol power',
+    smartBluetooth: true,
+    activeBalanceA: 1.0,
+    waterproof: false,
+    priceMultiplier: 1.48,
+    minAmps: 40,
+    maxAmps: 150,
+    baseWidthMm: 98,
+    baseHeightMm: 56,
+    depthMm: 16,
+  },
+  'basic-pcb': {
+    id: 'basic-pcb',
+    name: 'Compact Hardware BMS (PCB)',
+    shortName: 'Basic PCB',
+    tagline: 'PCB hijau tipis tanpa heatsink tebal — ringan buat pack kecil / bor',
+    smartBluetooth: false,
+    activeBalanceA: 0.04,
+    waterproof: false,
+    priceMultiplier: 0.45,
+    minAmps: 15,
+    maxAmps: 45,
+    baseWidthMm: 52,
+    baseHeightMm: 34,
+    depthMm: 4.5,
+  },
+}
+
 export const DEFAULT_PACK: PackConfig = {
   series: 13,
   parallel: 4,
@@ -181,6 +244,8 @@ export const DEFAULT_PACK: PackConfig = {
   useHolders: true,
   includeBms: true,
   bmsAmps: 40,
+  bmsModel: 'jbd-smart',
+  bmsMount: 'front',
   nickelSpecId: 'ni-020-10-2x',
   connector: 'XT60',
   showWrap: false,

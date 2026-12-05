@@ -14,10 +14,12 @@ import {
   patchSellerStockWorker,
   persistState,
   postFixPriceToWorker,
+  postQuoteProgressWorker,
   postQuoteToWorker,
+  postRegisterSellerWorker,
   type RakitState,
 } from './core/store'
-import type { CellSpec, PackConfig, QuoteRecord, ServiceKind, ViewState } from './core/types'
+import type { CellSpec, PackConfig, QuoteRecord, Seller, ServiceKind, ViewState } from './core/types'
 import { createRakitMcpTools, mountClientSideMcp } from './mcp/webmcp'
 
 type MainTab = 'customer' | 'deal' | 'seller'
@@ -223,6 +225,71 @@ export function App() {
     [showToast],
   )
 
+  const registerSeller = useCallback(
+    (payload: { name: string; city: string; whatsapp: string; leadTime: string; perCellFeeIdr: number }): string => {
+      const slug = payload.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'bengkel'
+      const id = `${slug}-${Date.now().toString(36)}`
+      const stock: Seller['stock'] = {}
+      for (const c of stateRef.current.cells) {
+        stock[c.id] = { cellId: c.id, stockQty: 80, priceIdr: c.defaultPriceIdr, batchNote: 'Ready bengkel baru' }
+      }
+      const seller: Seller = {
+        id,
+        slug,
+        name: payload.name,
+        city: payload.city,
+        whatsapp: payload.whatsapp,
+        rating: 5.0,
+        completedPacks: 0,
+        leadTime: payload.leadTime,
+        warranty: 'Garansi rakit 1 bulan',
+        verified: false,
+        bmsBasePriceIdr: 300000,
+        accessoriesPackIdr: 120000,
+        holderPairPriceIdr: 1100,
+        nickelPriceMultiplier: 1.0,
+        services: [
+          { kind: 'new_pack', enabled: true, label: 'Rakit Baru', baseFeeIdr: 55000, perCellFeeIdr: payload.perCellFeeIdr },
+          { kind: 'repack', enabled: true, label: 'Repack', baseFeeIdr: 75000, perCellFeeIdr: payload.perCellFeeIdr + 500 },
+          { kind: 'bms_service', enabled: true, label: 'Servis BMS', baseFeeIdr: 85000, perCellFeeIdr: 0 },
+          { kind: 'qc_test', enabled: true, label: 'Tes Kapasitas & IR', baseFeeIdr: 45000, perCellFeeIdr: 1000 },
+        ],
+        stock,
+      }
+      setState((prev) => ({ ...prev, sellers: [seller, ...prev.sellers], selectedSellerId: id }))
+      showToast(`Bengkel ${seller.name} terdaftar & aktif di LiosRakit!`)
+      void postRegisterSellerWorker(seller)
+      return id
+    },
+    [showToast],
+  )
+
+  const updateQuoteProgress = useCallback(
+    (code: string, patch: { status: QuoteRecord['status']; trackingNumber?: string; qcProofUrl?: string; qcNote?: string }) => {
+      const now = new Date().toISOString()
+      setState((prev) => ({
+        ...prev,
+        quotes: prev.quotes.map((q) =>
+          q.code !== code
+            ? q
+            : {
+                ...q,
+                status: patch.status,
+                trackingNumber: patch.trackingNumber ?? q.trackingNumber,
+                qcProofUrl: patch.qcProofUrl ?? q.qcProofUrl,
+                qcNote: patch.qcNote ?? q.qcNote,
+                updatedAt: now,
+              },
+        ),
+        activeQuoteCode: code,
+      }))
+      setTab('deal')
+      showToast(`Progres #${code} diperbarui ke ${patch.status === 'shipped' ? 'Dikirim' : 'Lolos Tes QC'}!`)
+      void postQuoteProgressWorker(code, patch)
+    },
+    [showToast],
+  )
+
   const markQuotePaid = useCallback(
     (code: string) => {
       const now = new Date().toISOString()
@@ -363,7 +430,9 @@ export function App() {
               onUpdateStock={updateSellerStock}
               onUpdateSellerMeta={updateSellerMeta}
               onAddCustomCell={addCustomCell}
+              onRegisterSeller={registerSeller}
               onSendFixPrice={sendFixPrice}
+              onUpdateQuoteProgress={updateQuoteProgress}
             />
           )}
 

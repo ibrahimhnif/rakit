@@ -1,4 +1,4 @@
-import { NICKEL_SPECS } from './catalog'
+import { BMS_MODELS, NICKEL_SPECS } from './catalog'
 import type {
   BomLineItem,
   CellSpec,
@@ -32,11 +32,12 @@ export function estimateSellerQuote(
       ? 18000
       : Math.round(layout.totalNickelMeters * nickelSpec.pricePerMeterIdr * seller.nickelPriceMultiplier)
 
+  const bmsModel = BMS_MODELS[pack.bmsModel ?? 'jbd-smart'] ?? BMS_MODELS['jbd-smart']
   const bmsScale = pack.series >= 13 ? 1 : pack.series >= 8 ? 0.65 : 0.42
-  const ampScale = pack.bmsAmps >= 60 ? 1.35 : pack.bmsAmps >= 40 ? 1 : 0.82
+  const ampScale = pack.bmsAmps >= 80 ? 1.55 : pack.bmsAmps >= 60 ? 1.3 : pack.bmsAmps >= 40 ? 1 : 0.82
   const bmsCost =
     pack.includeBms && pack.service !== 'qc_test'
-      ? Math.round((seller.bmsBasePriceIdr * bmsScale * ampScale) / 5000) * 5000
+      ? Math.round((seller.bmsBasePriceIdr * bmsScale * ampScale * bmsModel.priceMultiplier) / 5000) * 5000
       : pack.service === 'qc_test'
         ? 0
         : 18000
@@ -67,8 +68,10 @@ export function estimateSellerQuote(
     },
     {
       id: 'bms',
-      label: pack.includeBms ? `Smart BMS ${pack.series}S ${pack.bmsAmps}A` : 'Kabel Balance JST-XH',
-      detail: pack.includeBms ? 'Termasuk harness balance & solder' : 'Tanpa BMS',
+      label: pack.includeBms ? `${bmsModel.shortName} ${pack.series}S ${pack.bmsAmps}A` : 'Kabel Balance JST-XH',
+      detail: pack.includeBms
+        ? `${pack.series + 1} kabel balance (B−..B${pack.series})${bmsModel.smartBluetooth ? ' · Bluetooth' : ''}`
+        : 'Tanpa BMS',
       amountIdr: bmsCost,
     },
     {

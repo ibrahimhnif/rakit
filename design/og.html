@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<style>
+  @font-face {
+    font-family: 'Sofia Sans Condensed Variable';
+    src: url('../node_modules/@fontsource-variable/sofia-sans-condensed/files/sofia-sans-condensed-latin-wght-normal.woff2') format('woff2');
+    font-weight: 400 900;
+  }
+  @font-face {
+    font-family: 'Courier Prime';
+    src: url('../node_modules/@fontsource/courier-prime/files/courier-prime-latin-400-normal.woff2') format('woff2');
+    font-weight: 400;
+  }
+  @font-face {
+    font-family: 'Courier Prime';
+    src: url('../node_modules/@fontsource/courier-prime/files/courier-prime-latin-700-normal.woff2') format('woff2');
+    font-weight: 700;
+  }
+  :root {
+    --counter: #c9ccc4;
+    --paper: #f6e59b;
+    --carbon: #26337c;
+    --rule: rgba(38, 51, 124, 0.3);
+    --stamp: #c3261c;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    width: 1200px;
+    height: 630px;
+    overflow: hidden;
+    background: var(--counter);
+    color: var(--carbon);
+    font-family: 'Courier Prime', monospace;
+    padding: 30px 44px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 420px;
+    gap: 32px;
+    align-items: center;
+  }
+  .nota {
+    position: relative;
+    background-color: var(--paper);
+    background-image: radial-gradient(rgba(38, 51, 124, 0.085) 1px, transparent 1px);
+    background-size: 10px 10px;
+    padding: 32px 36px 34px;
+    box-shadow: 0 4px 10px rgba(0,0,0,0.1), 0 22px 40px -16px rgba(40,44,30,0.42);
+  }
+  .nota::before {
+    content: '';
+    position: absolute;
+    inset: -9px 0 auto;
+    height: 10px;
+    background: radial-gradient(circle at 8px 0, transparent 6px, var(--paper) 6.5px) 0 0 / 18px 10px repeat-x;
+  }
+  .nota::after {
+    content: '';
+    position: absolute;
+    inset: auto 0 -9px;
+    height: 10px;
+    background: radial-gradient(circle at 8px 10px, transparent 6px, var(--paper) 6.5px) 0 0 / 18px 10px repeat-x;
+  }
+  .lh {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding-bottom: 16px;
+    border-bottom: 4px double var(--carbon);
+  }
+  .brand { display: flex; align-items: center; gap: 14px; }
+  .mark {
+    width: 48px;
+    height: 48px;
+    border-radius: 10px;
+    background: var(--carbon);
+    color: var(--paper);
+    font-size: 26px;
+    font-weight: 700;
+    display: grid;
+    place-items: center;
+  }
+  .brand h2 {
+    font-family: 'Sofia Sans Condensed Variable', sans-serif;
+    font-size: 42px;
+    font-weight: 800;
+    line-height: 0.88;
+    letter-spacing: 0.03em;
+  }
+  .stamp {
+    font-family: 'Sofia Sans Condensed Variable', sans-serif;
+    font-size: 17px;
+    font-weight: 800;
+    letter-spacing: 0.12em;
+    color: var(--stamp);
+    border: 3px solid var(--stamp);
+    border-radius: 4px;
+    padding: 4px 11px;
+    transform: rotate(-3deg);
+    mix-blend-mode: multiply;
+  }
+  h1 {
+    font-size: 38px;
+    font-weight: 700;
+    line-height: 1.16;
+    margin: 22px 0 20px;
+    letter-spacing: -0.02em;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    border-top: 2.5px solid var(--carbon);
+  }
+  tr { border-bottom: 1.5px solid var(--rule); }
+  td { padding: 9px 4px; font-size: 17.5px; }
+  td:first-child { width: 28px; opacity: 0.7; }
+  td.nm { font-weight: 700; white-space: nowrap; }
+  td.tag { text-align: right; font-size: 15px; opacity: 0.84; }
+  .foot-line {
+    margin-top: 16px;
+    display: flex;
+    justify-content: space-between;
+    font-family: 'Sofia Sans Condensed Variable', sans-serif;
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    opacity: 0.88;
+  }
+  .stage {
+    background: #fff;
+    padding: 14px 14px 16px;
+    position: relative;
+    transform: rotate(1.2deg);
+    box-shadow: 0 4px 8px rgba(0,0,0,0.14), 0 22px 34px -14px rgba(40,44,30,0.44);
+  }
+  .stage::before {
+    content: '';
+    position: absolute;
+    top: -7px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 68px;
+    height: 9px;
+    border: 2.5px solid #8f959b;
+    border-bottom: 0;
+    border-radius: 1px;
+  }
+  .frame {
+    width: 100%;
+    height: 444px;
+    border: 1.5px solid var(--rule);
+    overflow: hidden;
+    background: radial-gradient(circle at 50% 42%, #2b3344 0%, #161b28 75%);
+    display: grid;
+    place-items: center;
+  }
+  .frame img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .stage-cap {
+    margin-top: 12px;
+    display: flex;
+    justify-content: space-between;
+    font-size: 15px;
+    font-weight: 700;
+  }
+  .stage-cap span:last-child { color: var(--stamp); }
+</style>
+</head>
+<body>
+  <article class="nota">
+    <div class="lh">
+      <div class="brand">
+        <div class="mark">R</div>
+        <h2>LIOSRAKIT</h2>
+      </div>
+      <div class="stamp">PERANTARA HOBI</div>
+    </div>
+
+    <h1>Rancang pack baterai 3D, nego WA, bayar nilai fix.</h1>
+
+    <table>
+      <tr><td>1</td><td class="nm">3D PBR &amp; BMS</td><td class="tag">JBD · Daly · JK · kabel balance</td></tr>
+      <tr><td>2</td><td class="nm">Cek stok seller</td><td class="tag">18650 · 21700 · 32700 · LFP</td></tr>
+      <tr><td>3</td><td class="nm">Estimasi BOM</td><td class="tag">Sel · nikel strip · jasa rakit</td></tr>
+      <tr><td>4</td><td class="nm">Deal &amp; WebMCP</td><td class="tag">Nego WA → tagihan fix QRIS</td></tr>
+    </table>
+
+    <div class="foot-line">
+      <span>PREVIEW 3D REALISTIS · STOK BENGKEL · QRIS</span>
+      <span>rakit.liostech.id</span>
+    </div>
+  </article>
+
+  <figure class="stage">
+    <div class="frame">
+      <img src="pack-hero.png" alt="" />
+    </div>
+    <figcaption class="stage-cap">
+      <span>Lampiran · 13S4P + BMS</span>
+      <span>PBR 3D · WebMCP</span>
+    </figcaption>
+  </figure>
+</body>
+</html>

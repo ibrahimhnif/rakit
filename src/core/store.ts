@@ -213,3 +213,39 @@ export async function patchSellerStockWorker(
     return false
   }
 }
+
+export async function postRegisterSellerWorker(seller: Seller): Promise<Seller | null> {
+  try {
+    const res = await fetch('/api/sellers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(seller),
+    })
+    if (!res.ok) return null
+    return (await res.json()) as Seller
+  } catch {
+    return null
+  }
+}
+
+export async function postQuoteProgressWorker(
+  code: string,
+  payload: {
+    status: QuoteRecord['status']
+    trackingNumber?: string | null
+    qcProofUrl?: string | null
+    qcNote?: string | null
+  },
+): Promise<QuoteRecord | null> {
+  try {
+    const res = await fetch(`/api/quotes/${encodeURIComponent(code)}/progress`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    if (!res.ok) return null
+    return (await res.json()) as QuoteRecord
+  } catch {
+    return null
+  }
+}

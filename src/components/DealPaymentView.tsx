@@ -182,9 +182,33 @@ export function DealPaymentView({ quotes, activeQuote, onSelectQuote, onMarkPaid
 
           {isPaid && (
             <div className="wa-slip" style={{ borderStyle: 'solid' }}>
-              <b>Pembayaran Terverifikasi (Escrow Rakit)</b>
+              <b>
+                {activeQuote.status === 'shipped'
+                  ? 'Pack Dikirim · Cek Resi'
+                  : activeQuote.status === 'qc_testing'
+                    ? 'Lolos Tes Voltase & QC'
+                    : 'Pembayaran Terverifikasi (Escrow Rakit)'}
+              </b>
               <div className="typed" style={{ fontSize: 12 }}>
-                Dana ditahan aman di perantara Rakit sampai {activeQuote.sellerName} mengunggah video tes voltase &amp; resi pengiriman.
+                {activeQuote.qcNote ? (
+                  <div style={{ marginBottom: 4 }}>Hasil QC: {activeQuote.qcNote}</div>
+                ) : (
+                  <div>
+                    Dana ditahan aman di perantara Rakit sampai {activeQuote.sellerName} mengunggah video tes voltase &amp; resi pengiriman.
+                  </div>
+                )}
+                {activeQuote.trackingNumber && (
+                  <div style={{ marginTop: 4 }}>
+                    <strong>Resi: {activeQuote.trackingNumber}</strong>
+                  </div>
+                )}
+                {activeQuote.qcProofUrl && (
+                  <div style={{ marginTop: 4 }}>
+                    <a href={activeQuote.qcProofUrl} target="_blank" rel="noreferrer" style={{ color: 'var(--carbon)', fontWeight: 700 }}>
+                      Lihat Bukti Video / Foto QC →
+                    </a>
+                  </div>
+                )}
               </div>
             </div>
           )}

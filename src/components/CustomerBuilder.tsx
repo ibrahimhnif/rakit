@@ -1,7 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { buildWhatsappQuoteUrl, estimateSellerQuote, exportBomCsv, exportWiringSvg, formatIdr } from '../core/bom'
-import { NICKEL_SPECS } from '../core/catalog'
+import { BMS_MODELS, NICKEL_SPECS } from '../core/catalog'
 import type {
+  BmsModelId,
+  BmsMount,
   CellSpec,
   ConnectorKind,
   ElectricalSummary,
@@ -61,6 +63,16 @@ export function CustomerBuilder({
   const [customerWa, setCustomerWa] = useState('')
   const [customerNote, setCustomerNote] = useState('')
   const [showOrderFields, setShowOrderFields] = useState(false)
+  const [fullscreen3d, setFullscreen3d] = useState(false)
+
+  useEffect(() => {
+    if (!fullscreen3d) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFullscreen3d(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [fullscreen3d])
 
   const activeEstimate = estimateSellerQuote(selectedSeller, pack, cell, layout, electrical)
   const allEstimates = sellers.map((s) => ({
@@ -111,7 +123,7 @@ export function CustomerBuilder({
         <div>
           <figure className="lampiran">
             <div className="stage-box">
-              <PackViewport3D pack={pack} cell={cell} layout={layout} view={view} />
+              {!fullscreen3d && <PackViewport3D pack={pack} cell={cell} layout={layout} view={view} />}
               <div className="stage-ctrl-top">
                 <div className="sgrp">
                   <button
@@ -133,7 +145,7 @@ export function CustomerBuilder({
                     className={`sbtn ${view.showWrap ? 'active' : ''}`}
                     onClick={() => onUpdateView({ showWrap: !view.showWrap })}
                   >
-                    PVC Wrap
+                    PVC
                   </button>
                   <button
                     type="button"
@@ -154,6 +166,9 @@ export function CustomerBuilder({
                       {preset.toUpperCase()}
                     </button>
                   ))}
+                  <button type="button" className="sbtn" onClick={() => setFullscreen3d(true)} title="Preview 3D layar penuh">
+                    ⤢ Full
+                  </button>
                 </div>
               </div>
               <div className="stage-ctrl-bot">
@@ -424,6 +439,57 @@ export function CustomerBuilder({
                 ))}
               </select>
             </div>
+
+            {pack.includeBms && (
+              <div style={{ marginTop: 9, display: 'flex', flexDirection: 'column', gap: 7 }}>
+                <div className="field-grid">
+                  <select
+                    className="nota-select"
+                    aria-label="Model BMS"
+                    value={pack.bmsModel ?? 'jbd-smart'}
+                    onChange={(e) => onUpdatePack({ bmsModel: e.target.value as BmsModelId })}
+                  >
+                    {Object.values(BMS_MODELS).map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="seg cols-3" role="group" aria-label="Posisi pasang BMS">
+                    {(
+                      [
+                        ['front', 'Depan'],
+                        ['top', 'Atas'],
+                        ['side', 'Samping'],
+                      ] as [BmsMount, string][]
+                    ).map(([m, lbl]) => (
+                      <button
+                        key={m}
+                        type="button"
+                        className={(pack.bmsMount ?? 'front') === m ? 'active' : ''}
+                        onClick={() => onUpdatePack({ bmsMount: m })}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="sl-row" style={{ marginBottom: 0 }}>
+                  <div className="sl-top">
+                    <span>Rating Arus BMS ({pack.series + 1} kabel balance)</span>
+                    <strong>{pack.bmsAmps}A kontinu</strong>
+                  </div>
+                  <input
+                    type="range"
+                    min={15}
+                    max={120}
+                    step={5}
+                    value={pack.bmsAmps}
+                    onChange={(e) => onUpdatePack({ bmsAmps: Number(e.target.value) })}
+                  />
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Safety Checks */}
@@ -531,6 +597,109 @@ export function CustomerBuilder({
           ))}
         </div>
       </div>
+
+      {/* Fullscreen 3D Modal Dialog */}
+      {fullscreen3d && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Preview 3D Rakit Layar Penuh"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setFullscreen3d(false)
+          }}
+        >
+          <div className="modal-card">
+            <div className="modal-head">
+              <div>
+                <span className="form-f" style={{ fontSize: 13, fontWeight: 800, opacity: 0.78, letterSpacing: '0.06em' }}>
+                  PREVIEW 3D LAYAR PENUH · {pack.series}S{pack.parallel}P {cell.shortName.toUpperCase()}
+                </span>
+                <div className="typed" style={{ fontSize: 12 }}>
+                  {electrical.nominalVoltage}V · {electrical.capacityAh}Ah · {electrical.energyWh}Wh · BMS{' '}
+                  {pack.includeBms ? `${BMS_MODELS[pack.bmsModel ?? 'jbd-smart']?.shortName} ${pack.bmsAmps}A (${pack.series + 1} kabel)` : 'Tanpa BMS'}
+                </div>
+              </div>
+              <div className="btn-row">
+                {pack.includeBms && (
+                  <select
+                    className="nota-select"
+                    style={{ width: 'auto', padding: '4px 8px' }}
+                    value={pack.bmsModel ?? 'jbd-smart'}
+                    onChange={(e) => onUpdatePack({ bmsModel: e.target.value as BmsModelId })}
+                  >
+                    {Object.values(BMS_MODELS).map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.shortName}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button type="button" className="btn sm" onClick={() => setFullscreen3d(false)}>
+                  ✕ Tutup
+                </button>
+              </div>
+            </div>
+
+            <div className="modal-stage">
+              <PackViewport3D pack={pack} cell={cell} layout={layout} view={view} />
+              <div className="stage-ctrl-top">
+                <div className="sgrp">
+                  <button
+                    type="button"
+                    className={`sbtn ${view.exploded === 0 ? 'active' : ''}`}
+                    onClick={() => onUpdateView({ exploded: 0 })}
+                  >
+                    Assembled
+                  </button>
+                  <button
+                    type="button"
+                    className={`sbtn ${view.exploded > 0.1 ? 'active' : ''}`}
+                    onClick={() => onUpdateView({ exploded: view.exploded > 0.1 ? 0 : 0.85 })}
+                  >
+                    Exploded
+                  </button>
+                  <button
+                    type="button"
+                    className={`sbtn ${view.showWrap ? 'active' : ''}`}
+                    onClick={() => onUpdateView({ showWrap: !view.showWrap })}
+                  >
+                    PVC Wrap
+                  </button>
+                </div>
+                <div className="sgrp">
+                  {(['iso', 'top', 'bms'] as const).map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      className={`sbtn ${view.cameraPreset === preset ? 'active' : ''}`}
+                      onClick={() => onUpdateView({ cameraPreset: preset })}
+                    >
+                      {preset.toUpperCase()}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="sl-row" style={{ marginTop: 10, marginBottom: 0 }}>
+              <div className="sl-top">
+                <span>Exploded View ({Math.round(view.exploded * 100)}%)</span>
+                <span>
+                  {layout.widthMm}×{layout.depthMm}×{layout.heightMm} mm · ~{electrical.packWeightKg} kg · {layout.totalNickelMeters} m nikel
+                </span>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                value={Math.round(view.exploded * 100)}
+                onChange={(e) => onUpdateView({ exploded: Number(e.target.value) / 100 })}
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

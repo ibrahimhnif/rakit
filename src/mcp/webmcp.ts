@@ -2,7 +2,7 @@ import { estimateSellerQuote, formatIdr } from '../core/bom'
 import { evaluatePackElectrical, recommendNickelSpec, solveTopologyFromTarget } from '../core/electrical'
 import { buildPackLayout } from '../core/layout'
 import type { RakitState } from '../core/store'
-import type { CellSpec, ConnectorKind, LayoutMode, NickelSpecId, PackConfig, ServiceKind, ViewState } from '../core/types'
+import type { BmsModelId, BmsMount, CellSpec, ConnectorKind, LayoutMode, NickelSpecId, PackConfig, ServiceKind, ViewState } from '../core/types'
 
 export interface McpToolSpec {
   name: string
@@ -139,13 +139,15 @@ export function createRakitMcpTools(ctrl: RakitMcpController): McpToolSpec[] {
     },
     {
       name: 'set_components',
-      description: 'Ubah spesifikasi nikel strip, BMS, konektor (XT60/XT90/Anderson50), atau PVC heat-shrink.',
+      description: 'Ubah spesifikasi nikel strip, model BMS (jbd-smart/daly-red/jk-active/basic-pcb), posisi pasang BMS, arus BMS, konektor, atau PVC wrap.',
       inputSchema: {
         type: 'object',
         properties: {
           nickelSpecId: { type: 'string', enum: ['ni-015-8', 'ni-020-10', 'ni-020-10-2x', 'ni-cu-sandwich'] },
           includeBms: { type: 'boolean' },
           bmsAmps: { type: 'number' },
+          bmsModel: { type: 'string', enum: ['jbd-smart', 'daly-red', 'jk-active', 'basic-pcb'] },
+          bmsMount: { type: 'string', enum: ['front', 'top', 'side'] },
           connector: { type: 'string', enum: ['XT60', 'XT90', 'Anderson50', 'DC5521'] },
           showWrap: { type: 'boolean' },
         },
@@ -154,14 +156,16 @@ export function createRakitMcpTools(ctrl: RakitMcpController): McpToolSpec[] {
         const patch: Partial<PackConfig> = {}
         if (typeof args.nickelSpecId === 'string') patch.nickelSpecId = args.nickelSpecId as NickelSpecId
         if (typeof args.includeBms === 'boolean') patch.includeBms = args.includeBms
-        if (typeof args.bmsAmps === 'number') patch.bmsAmps = Math.max(10, Math.min(150, Math.round(args.bmsAmps)))
+        if (typeof args.bmsAmps === 'number') patch.bmsAmps = Math.max(15, Math.min(150, Math.round(args.bmsAmps)))
+        if (typeof args.bmsModel === 'string') patch.bmsModel = args.bmsModel as BmsModelId
+        if (typeof args.bmsMount === 'string') patch.bmsMount = args.bmsMount as BmsMount
         if (typeof args.connector === 'string') patch.connector = args.connector as ConnectorKind
         if (typeof args.showWrap === 'boolean') {
           patch.showWrap = args.showWrap
           ctrl.updateView({ showWrap: args.showWrap })
         }
         ctrl.updatePack(patch)
-        ctrl.logCall('set_components', args, `Komponen diperbarui`)
+        ctrl.logCall('set_components', args, `Komponen & BMS diperbarui`)
         return { ok: true, applied: patch }
       },
     },

@@ -183,6 +183,57 @@ export default {
         return json(rowToQuote(updated, sellers))
       }
 
+      // POST /api/sellers -> register a new seller workshop
+      if (url.pathname === '/api/sellers' && request.method === 'POST') {
+        const s = (await request.json()) as Seller
+        if (!s.id || !s.name || !s.whatsapp) return json({ error: 'Nama bengkel & WA wajib diisi.' }, 400)
+        const now = new Date().toISOString()
+        await env.DB.prepare(
+          `INSERT INTO sellers (id, slug, name, city, whatsapp, rating, completed_packs, lead_time, warranty, verified, config_json, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+          .bind(
+            s.id,
+            s.slug || s.id,
+            s.name,
+            s.city || 'Indonesia',
+            s.whatsapp,
+            s.rating || 5.0,
+            s.completedPacks || 0,
+            s.leadTime || '3 hari kerja',
+            s.warranty || 'Garansi rakit 1 bulan',
+            s.verified ? 1 : 0,
+            JSON.stringify(s),
+            now,
+          )
+          .run()
+        return json(s, 201)
+      }
+
+      // POST /api/quotes/:code/progress -> seller updates build/QC/shipping progress, tracking number & QC proof
+      const progMatch = url.pathname.match(/^\/api\/quotes\/([^/]+)\/progress$/)
+      if (progMatch && request.method === 'POST') {
+        const code = decodeURIComponent(progMatch[1])
+        const body = (await request.json()) as {
+          status: QuoteRecord['status']
+          trackingNumber?: string | null
+          qcProofUrl?: string | null
+          qcNote?: string | null
+        }
+        const existing = await env.DB.prepare('SELECT * FROM quotes WHERE code = ?').bind(code).first<QuoteRow>()
+        if (!existing) return json({ error: 'Quote tidak ditemukan.' }, 404)
+        const now = new Date().toISOString()
+        const mergedNote = body.qcNote ? `${existing.deal_note || ''}\n[QC] ${body.qcNote}`.trim() : existing.deal_note
+        await env.DB.prepare(
+          `UPDATE quotes SET status = ?, tracking_number = ?, deal_note = ?, updated_at = ? WHERE code = ?`,
+        )
+          .bind(body.status, body.trackingNumber ?? existing.tracking_number, mergedNote, now, code)
+          .run()
+        const sellers = await ensureSeedSellers(env)
+        const updated = await env.DB.prepare('SELECT * FROM quotes WHERE code = ?').bind(code).first<QuoteRow>()
+        return json(rowToQuote(updated!, sellers))
+      }
+
       // PATCH /api/sellers/:id -> seller updates cell stock, price, or labor rate
       const sellerMatch = url.pathname.match(/^\/api\/sellers\/([^/]+)$/)
       if (sellerMatch && request.method === 'PATCH') {

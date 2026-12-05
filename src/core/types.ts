@@ -4,6 +4,24 @@ export type LayoutMode = 'hex' | 'grid'
 export type ServiceKind = 'new_pack' | 'repack' | 'bms_service' | 'qc_test'
 export type ConnectorKind = 'XT60' | 'XT90' | 'Anderson50' | 'DC5521'
 export type NickelSpecId = 'ni-015-8' | 'ni-020-10' | 'ni-020-10-2x' | 'ni-cu-sandwich'
+export type BmsModelId = 'jbd-smart' | 'daly-red' | 'jk-active' | 'basic-pcb'
+export type BmsMount = 'front' | 'top' | 'side'
+
+export interface BmsModelSpec {
+  id: BmsModelId
+  name: string
+  shortName: string
+  tagline: string
+  smartBluetooth: boolean
+  activeBalanceA: number
+  waterproof: boolean
+  priceMultiplier: number
+  minAmps: number
+  maxAmps: number
+  baseWidthMm: number
+  baseHeightMm: number
+  depthMm: number
+}
 
 export interface CellSpec {
   id: string
@@ -51,6 +69,8 @@ export interface PackConfig {
   useHolders: boolean
   includeBms: boolean
   bmsAmps: number
+  bmsModel: BmsModelId
+  bmsMount: BmsMount
   nickelSpecId: NickelSpecId
   connector: ConnectorKind
   showWrap: boolean
@@ -203,6 +223,8 @@ export interface QuoteRecord {
   shippingIdr: number | null
   dealNote: string | null
   trackingNumber: string | null
+  qcProofUrl?: string | null
+  qcNote?: string | null
   payment: QuotePayment | null
 }
 
